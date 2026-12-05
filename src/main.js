@@ -676,7 +676,7 @@ async function startFfmpegPlayback(item, token, options = {}) {
     hideEngineOverlay();
     const msg = err?.message || 'Unable to decode this file.';
     if (!msg.toLowerCase().includes('terminated')) {
-      showToast(`Playback error: ${msg.slice(0, 90)}`, { duration: 6000 });
+      showToast(`Playback error: ${msg.slice(0, 180)}`, { duration: 7000 });
     }
   }
 }
@@ -711,7 +711,7 @@ function waitForVideoReady(video, token) {
 
     const timer = window.setTimeout(() => {
       finish(false, 'timeout');
-    }, 6000);
+    }, 15000);
 
     const cleanup = () => {
       clearTimeout(timer);

@@ -1,7 +1,8 @@
 /**
  * Self-contained inline ESM Web Worker for FFmpeg.wasm.
  * Receives pre-fetched coreBlobURL and zero-copy transferred wasmBinary from the main thread,
- * so zero network requests occur inside the Worker (works offline, behind SW, and in strict CSP/sandboxed PWAs).
+ * and supports chunked MEMFS file streaming so ChromeOS files (Google Drive, Files app, USB,
+ * FileSystemFileHandle) never hit FileReaderSync permission errors inside Blob Workers.
  */
 
 let core = null;
@@ -28,6 +29,34 @@ async function handleLoad({ coreBlobURL, wasmBinary }) {
     self.postMessage({ type: 'PROGRESS', data });
   });
 
+  return true;
+}
+
+function writeChunk({ path, data, position, create }) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (create) {
+    try {
+      core.FS.unlink(path);
+    } catch {
+      // File may not exist yet
+    }
+    const stream = core.FS.open(path, 'w+');
+    try {
+      if (bytes.byteLength > 0) {
+        core.FS.write(stream, bytes, 0, bytes.byteLength, 0);
+      }
+    } finally {
+      core.FS.close(stream);
+    }
+    return true;
+  }
+
+  const stream = core.FS.open(path, 'r+');
+  try {
+    core.FS.write(stream, bytes, 0, bytes.byteLength, position);
+  } finally {
+    core.FS.close(stream);
+  }
   return true;
 }
 
@@ -58,6 +87,9 @@ self.onmessage = async ({ data: { id, type, data } }) => {
       case 'WRITE_FILE':
         core.FS.writeFile(data.path, data.data);
         result = true;
+        break;
+      case 'WRITE_CHUNK':
+        result = writeChunk(data);
         break;
       case 'READ_FILE':
         result = core.FS.readFile(data.path, data.encoding ? { encoding: data.encoding } : undefined);
