@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d1016" />
+    <meta
+      name="description"
+      content="ChromeOS Viewer — Universal offline Progressive Web App video player for ChromeOS supporting MP4, MKV, AVI, MPEG, WebM, MOV, FLV, WMV, and subtitles."
+    />
+    <title>ChromeOS Viewer — Universal Video Player</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="64x64" href="./icons/icon-64.png" />
+    <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app" class="app-shell is-empty" data-controls-visible="true">
+      <!-- Hidden fallback inputs for ChromeOS / non-FSA browsers -->
+      <input id="file-input" type="file" multiple hidden />
+      <input id="folder-input" type="file" webkitdirectory directory multiple hidden />
+      <input id="subtitle-input" type="file" accept=".vtt,.srt,.ass,.ssa" hidden />
+
+      <!-- Top Floating Header -->
+      <header class="topbar" id="topbar">
+        <div class="topbar-left">
+          <div class="brand-mark" id="brand-home" title="ChromeOS Viewer">
+            <img src="./icons/icon-64.png" alt="" class="brand-icon" width="28" height="28" />
+            <span class="brand-name">ChromeOS Viewer</span>
+          </div>
+          <div class="media-title-group" id="media-title-group" hidden>
+            <span class="topbar-divider" aria-hidden="true"></span>
+            <span class="media-title" id="media-title" title=""></span>
+            <span class="engine-badge" id="engine-badge" hidden></span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button
+            type="button"
+            class="btn-pill btn-accent"
+            id="btn-install-pwa"
+            hidden
+            title="Install ChromeOS Viewer as a ChromeOS App"
+          >
+            Install App
+          </button>
+
+          <button
+            type="button"
+            class="btn-icon-text"
+            id="btn-open-files"
+            title="Open video or subtitle files (O)"
+          >
+            <span class="icon-slot" data-icon="fileVideo"></span>
+            <span class="btn-label">Open</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn-icon-text"
+            id="btn-open-folder"
+            title="Open a local video folder"
+          >
+            <span class="icon-slot" data-icon="folder"></span>
+            <span class="btn-label">Folder</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn-icon"
+            id="btn-toggle-info"
+            title="Media info & tracks (I)"
+            aria-label="Media info and tracks"
+            aria-expanded="false"
+          >
+            <span class="icon-slot" data-icon="info"></span>
+          </button>
+
+          <button
+            type="button"
+            class="btn-icon"
+            id="btn-toggle-playlist"
+            title="Playlist & queue (Q)"
+            aria-label="Toggle playlist"
+            aria-expanded="false"
+          >
+            <span class="icon-slot" data-icon="playlist"></span>
+            <span class="badge-count" id="playlist-count" hidden>0</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn-icon"
+            id="btn-shortcuts"
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+          >
+            <span class="icon-slot" data-icon="keyboard"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Cinema Stage -->
+      <main class="stage" id="stage">
+        <video
+          id="video-el"
+          class="video-surface"
+          playsinline
+          preload="metadata"
+          crossorigin="anonymous"
+        ></video>
+
+        <!-- Empty Welcome / Drop Landing -->
+        <section class="empty-state" id="empty-state" aria-label="Open a video">
+          <div class="empty-card">
+            <img
+              src="./icons/icon-192.png"
+              alt="ChromeOS Viewer icon"
+              class="empty-hero-icon"
+              width="76"
+              height="76"
+            />
+            <h1 class="empty-heading">ChromeOS Viewer</h1>
+            <p class="empty-subcopy">
+              Drop any video file or folder here to play directly on your Chromebook — completely
+              local and offline-ready.
+            </p>
+
+            <div class="empty-actions">
+              <button type="button" class="btn-primary" id="btn-empty-open">
+                <span class="icon-slot" data-icon="fileVideo"></span>
+                <span>Open Video Files</span>
+              </button>
+              <button type="button" class="btn-secondary" id="btn-empty-folder">
+                <span class="icon-slot" data-icon="folder"></span>
+                <span>Open Folder</span>
+              </button>
+              <button type="button" class="btn-ghost" id="btn-demo-video">
+                <span class="icon-slot" data-icon="sparkles"></span>
+                <span>Play Sample Clip</span>
+              </button>
+            </div>
+
+            <div class="format-strip" aria-label="Supported video and subtitle formats">
+              <span class="format-chip">MP4</span>
+              <span class="format-chip">MKV</span>
+              <span class="format-chip">AVI</span>
+              <span class="format-chip">MPEG</span>
+              <span class="format-chip">MOV</span>
+              <span class="format-chip">WebM</span>
+              <span class="format-chip">TS / M2TS</span>
+              <span class="format-chip">FLV / WMV</span>
+              <span class="format-chip">SRT · VTT · ASS</span>
+            </div>
+
+            <p class="empty-hint">
+              Tip: Install as an app to open videos directly from the ChromeOS Files app.
+            </p>
+          </div>
+        </section>
+
+        <!-- Full-Window Drag-and-Drop Overlay -->
+        <div class="drop-overlay" id="drop-overlay" hidden aria-hidden="true">
+          <div class="drop-overlay-inner">
+            <span class="drop-icon" data-icon="fileVideo"></span>
+            <p class="drop-title">Drop videos, folders, or subtitles</p>
+            <p class="drop-subtitle">MP4 · MKV · AVI · MPEG · WebM · MOV · SRT · VTT · ASS</p>
+          </div>
+        </div>
+
+        <!-- Center Play/Pause Flash Feedback -->
+        <div class="center-feedback" id="center-feedback" aria-hidden="true"></div>
+
+        <!-- Subtle Toast Notification -->
+        <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+        <!-- FFmpeg Engine Transcoding / Probing Overlay -->
+        <div class="engine-overlay" id="engine-overlay" hidden role="status" aria-live="polite">
+          <div class="engine-card">
+            <div class="engine-card-header">
+              <div class="engine-spinner" aria-hidden="true"></div>
+              <div>
+                <h2 class="engine-title" id="engine-overlay-title">Preparing video for playback</h2>
+                <p class="engine-subtitle" id="engine-overlay-subtitle">
+                  Initializing local WebAssembly engine…
+                </p>
+              </div>
+            </div>
+
+            <div class="engine-progress-track">
+              <div class="engine-progress-fill" id="engine-progress-fill" style="width: 0%"></div>
+            </div>
+
+            <div class="engine-meta-row">
+              <span class="mono-text" id="engine-progress-pct">0%</span>
+              <span class="mono-text" id="engine-progress-detail">Local · Offline</span>
+            </div>
+
+            <div class="engine-card-actions">
+              <button type="button" class="btn-secondary btn-sm" id="btn-cancel-engine">
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- Bottom Floating Cinema Control Dock -->
+      <footer class="controls-dock" id="controls-dock" hidden>
+        <!-- Precision Scrub Timeline -->
+        <div class="timeline-wrapper" id="timeline-wrapper">
+          <div class="timeline-tooltip mono-text" id="timeline-tooltip" hidden>0:00</div>
+          <div
+            class="timeline-track"
+            id="timeline-track"
+            role="slider"
+            tabindex="0"
+            aria-label="Playback position"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div class="timeline-buffered" id="timeline-buffered"></div>
+            <div class="timeline-ab-loop" id="timeline-ab-loop" hidden></div>
+            <div class="timeline-progress" id="timeline-progress"></div>
+            <div class="timeline-thumb" id="timeline-thumb"></div>
+          </div>
+        </div>
+
+        <!-- Main Controls Row -->
+        <div class="controls-row">
+          <div class="controls-left">
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-prev"
+              title="Previous video (Shift+P)"
+              aria-label="Previous video"
+            >
+              <span class="icon-slot" data-icon="prev"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn ctrl-btn-primary"
+              id="btn-play-pause"
+              title="Play / Pause (Space)"
+              aria-label="Play"
+            >
+              <span class="icon-slot" data-icon="play"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-next"
+              title="Next video (N)"
+              aria-label="Next video"
+            >
+              <span class="icon-slot" data-icon="next"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-skip-back"
+              title="Rewind 10s (J)"
+              aria-label="Rewind 10 seconds"
+            >
+              <span class="icon-slot" data-icon="skipBack"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-skip-forward"
+              title="Forward 10s (L)"
+              aria-label="Forward 10 seconds"
+            >
+              <span class="icon-slot" data-icon="skipForward"></span>
+            </button>
+
+            <div class="volume-group">
+              <button
+                type="button"
+                class="ctrl-btn"
+                id="btn-mute"
+                title="Mute / Unmute (M)"
+                aria-label="Mute"
+              >
+                <span class="icon-slot" data-icon="volumeHigh"></span>
+              </button>
+              <input
+                type="range"
+                id="volume-slider"
+                class="volume-slider"
+                min="0"
+                max="2"
+                step="0.02"
+                value="1"
+                aria-label="Volume and audio boost up to 200 percent"
+              />
+              <span class="volume-readout mono-text" id="volume-readout">100%</span>
+            </div>
+
+            <div class="time-display mono-text" id="time-display">
+              <span id="time-current">0:00</span>
+              <span class="time-sep">/</span>
+              <span id="time-duration">0:00</span>
+            </div>
+          </div>
+
+          <div class="controls-right">
+            <button
+              type="button"
+              class="ctrl-pill mono-text"
+              id="btn-ab-loop"
+              title="Set A-B loop segment"
+            >
+              A-B
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-screenshot"
+              title="Save frame screenshot (S)"
+              aria-label="Save screenshot"
+            >
+              <span class="icon-slot" data-icon="camera"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-subtitles"
+              title="Subtitles & captions (C)"
+              aria-label="Subtitles menu"
+              aria-expanded="false"
+            >
+              <span class="icon-slot" data-icon="subtitles"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-pill mono-text"
+              id="btn-settings"
+              title="Playback speed, aspect ratio & engine"
+              aria-expanded="false"
+            >
+              1×
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-pip"
+              title="Picture-in-Picture (P)"
+              aria-label="Picture-in-Picture"
+            >
+              <span class="icon-slot" data-icon="pip"></span>
+            </button>
+
+            <button
+              type="button"
+              class="ctrl-btn"
+              id="btn-fullscreen"
+              title="Fullscreen (F)"
+              aria-label="Toggle fullscreen"
+            >
+              <span class="icon-slot" data-icon="fullscreen"></span>
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      <!-- Subtitles Popover -->
+      <div class="popover" id="popover-subtitles" hidden role="dialog" aria-label="Subtitles">
+        <div class="popover-header">
+          <span>Subtitles</span>
+          <button type="button" class="btn-link" id="btn-load-subtitle">+ Load .srt / .vtt / .ass</button>
+        </div>
+
+        <div class="popover-list" id="subtitle-track-list"></div>
+
+        <div class="popover-section">
+          <div class="popover-row">
+            <span class="popover-label">Text size</span>
+            <div class="segmented" id="subtitle-size-group">
+              <button type="button" data-sub-size="small">S</button>
+              <button type="button" data-sub-size="medium" class="is-active">M</button>
+              <button type="button" data-sub-size="large">L</button>
+            </div>
+          </div>
+          <div class="popover-row">
+            <span class="popover-label">Timing offset</span>
+            <div class="stepper">
+              <button type="button" id="btn-sub-delay-minus" aria-label="Earlier by 0.5 seconds">-0.5s</button>
+              <span class="mono-text" id="sub-delay-value">0.0s</span>
+              <button type="button" id="btn-sub-delay-plus" aria-label="Later by 0.5 seconds">+0.5s</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Playback Settings Popover -->
+      <div class="popover" id="popover-settings" hidden role="dialog" aria-label="Playback settings">
+        <div class="popover-header">
+          <span>Playback</span>
+        </div>
+
+        <div class="popover-section">
+          <div class="popover-label-block">Speed</div>
+          <div class="chip-grid" id="speed-grid">
+            <button type="button" data-speed="0.25">0.25×</button>
+            <button type="button" data-speed="0.5">0.5×</button>
+            <button type="button" data-speed="0.75">0.75×</button>
+            <button type="button" data-speed="1" class="is-active">1×</button>
+            <button type="button" data-speed="1.25">1.25×</button>
+            <button type="button" data-speed="1.5">1.5×</button>
+            <button type="button" data-speed="2">2×</button>
+          </div>
+        </div>
+
+        <div class="popover-section">
+          <div class="popover-label-block">Aspect Ratio & Fit</div>
+          <div class="chip-grid" id="aspect-grid">
+            <button type="button" data-aspect="contain" class="is-active">Fit</button>
+            <button type="button" data-aspect="cover">Fill</button>
+            <button type="button" data-aspect="16/9">16:9</button>
+            <button type="button" data-aspect="4/3">4:3</button>
+            <button type="button" data-aspect="21/9">21:9</button>
+          </div>
+        </div>
+
+        <div class="popover-section">
+          <div class="popover-row">
+            <span class="popover-label">Repeat</span>
+            <div class="segmented" id="loop-mode-group">
+              <button type="button" data-loop="off" class="is-active">Off</button>
+              <button type="button" data-loop="one">One</button>
+              <button type="button" data-loop="all">All</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="popover-section">
+          <button type="button" class="btn-full-action" id="btn-force-transcode">
+            Fix Audio / Compatibility Mode (FFmpeg)
+          </button>
+          <button type="button" class="btn-full-action" id="btn-export-mp4" hidden>
+            <span class="icon-slot" data-icon="download"></span>
+            <span>Save Converted MP4</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Slide-Over Playlist Drawer -->
+      <aside class="drawer" id="drawer-playlist" hidden aria-label="Playlist">
+        <div class="drawer-header">
+          <div>
+            <h2 class="drawer-title">Playlist</h2>
+            <p class="drawer-subtitle" id="playlist-summary">0 videos</p>
+          </div>
+          <div class="drawer-header-actions">
+            <button type="button" class="btn-ghost btn-sm" id="btn-clear-playlist">Clear</button>
+            <button
+              type="button"
+              class="btn-icon btn-sm"
+              id="btn-close-playlist"
+              aria-label="Close playlist"
+            >
+              <span class="icon-slot" data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="drawer-search">
+          <input
+            type="search"
+            id="playlist-filter"
+            placeholder="Filter videos…"
+            aria-label="Filter playlist"
+          />
+        </div>
+
+        <ul class="playlist-list" id="playlist-list"></ul>
+      </aside>
+
+      <!-- Slide-Over Media Info & Tracks Drawer -->
+      <aside class="drawer" id="drawer-info" hidden aria-label="Media Info and Tracks">
+        <div class="drawer-header">
+          <div>
+            <h2 class="drawer-title">Media Info</h2>
+            <p class="drawer-subtitle" id="info-engine-subtitle">No media loaded</p>
+          </div>
+          <button
+            type="button"
+            class="btn-icon btn-sm"
+            id="btn-close-info"
+            aria-label="Close media info"
+          >
+            <span class="icon-slot" data-icon="close"></span>
+          </button>
+        </div>
+
+        <div class="drawer-body" id="info-drawer-body">
+          <div class="info-empty">Load a video to inspect container, codec, and track details.</div>
+        </div>
+      </aside>
+
+      <!-- Keyboard Shortcuts Modal -->
+      <div class="modal-backdrop" id="modal-shortcuts" hidden role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2>Keyboard Shortcuts</h2>
+            <button
+              type="button"
+              class="btn-icon btn-sm"
+              id="btn-close-shortcuts"
+              aria-label="Close shortcuts"
+            >
+              <span class="icon-slot" data-icon="close"></span>
+            </button>
+          </div>
+          <div class="shortcuts-grid">
+            <div class="shortcut-item"><span>Play / Pause</span><kbd>Space</kbd> / <kbd>K</kbd></div>
+            <div class="shortcut-item"><span>Seek ±5s</span><kbd>←</kbd> / <kbd>→</kbd></div>
+            <div class="shortcut-item"><span>Seek ±10s</span><kbd>J</kbd> / <kbd>L</kbd></div>
+            <div class="shortcut-item"><span>Frame step (paused)</span><kbd>,</kbd> / <kbd>.</kbd></div>
+            <div class="shortcut-item"><span>Volume / Boost</span><kbd>↑</kbd> / <kbd>↓</kbd></div>
+            <div class="shortcut-item"><span>Mute / Unmute</span><kbd>M</kbd></div>
+            <div class="shortcut-item"><span>Fullscreen</span><kbd>F</kbd></div>
+            <div class="shortcut-item"><span>Picture-in-Picture</span><kbd>P</kbd></div>
+            <div class="shortcut-item"><span>Subtitles</span><kbd>C</kbd></div>
+            <div class="shortcut-item"><span>Speed − / +</span><kbd>[</kbd> / <kbd>]</kbd></div>
+            <div class="shortcut-item"><span>Next / Previous</span><kbd>N</kbd> / <kbd>Shift+P</kbd></div>
+            <div class="shortcut-item"><span>Open files</span><kbd>O</kbd></div>
+            <div class="shortcut-item"><span>Playlist</span><kbd>Q</kbd></div>
+            <div class="shortcut-item"><span>Media info</span><kbd>I</kbd></div>
+            <div class="shortcut-item"><span>Save screenshot</span><kbd>S</kbd></div>
+            <div class="shortcut-item"><span>Jump to 0–90%</span><kbd>0</kbd>–<kbd>9</kbd></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

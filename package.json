@@ -1,0 +1,27 @@
+{
+  "name": "chromeos-viewer",
+  "version": "1.0.0",
+  "description": "Universal offline-ready video player PWA for ChromeOS supporting MP4, MKV, AVI, MPEG, WebM, MOV, and more.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "copy:ffmpeg": "node scripts/copy-ffmpeg.mjs",
+    "postinstall": "node scripts/copy-ffmpeg.mjs",
+    "predev": "node scripts/copy-ffmpeg.mjs",
+    "prebuild": "node scripts/copy-ffmpeg.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "jsdom": "^31.0.1",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@ffmpeg/core": "^0.12.10",
+    "@ffmpeg/ffmpeg": "^0.12.15"
+  }
+}
