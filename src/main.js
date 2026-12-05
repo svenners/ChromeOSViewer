@@ -21,6 +21,7 @@ import {
   saveResumePosition,
 } from './player/storage.js';
 import { FFmpegEngine } from './player/ffmpegEngine.js';
+import { isMseSupported, MseStreamPlayer } from './player/mseStreamPlayer.js';
 import { AudioBoostController } from './player/audioBoost.js';
 import {
   buildFilePickerAccept,
@@ -135,8 +136,9 @@ const state = {
   currentIndex: -1,
   loadToken: 0,
   activeObjectUrl: null,
+  activeStreamPlayer: null,
   convertedBlob: null,
-  engineMode: 'idle', // 'idle' | 'native' | 'remux' | 'audio-transcode' | 'full-transcode'
+  engineMode: 'idle', // 'idle' | 'native' | 'live-stream' | 'remux' | 'audio-transcode' | 'full-transcode'
   probeSummary: null,
   selectedAudioIndex: 0,
   subtitles: [], // [{ id, label, source: 'external'|'embedded', vttText?, streamIndex?, url? }]
@@ -458,6 +460,11 @@ function resetToEmptyState() {
 // ============================================================================
 
 function cleanupMediaResources() {
+  if (state.activeStreamPlayer) {
+    state.activeStreamPlayer.destroy().catch(() => {});
+    state.activeStreamPlayer = null;
+  }
+
   els.video.pause();
   els.video.removeAttribute('src');
   els.video.load();
@@ -601,11 +608,118 @@ async function inspectHybridTracksInBackground(item, token) {
 }
 
 async function startFfmpegPlayback(item, token, options = {}) {
-  const { probeSummary = state.probeSummary, audioStreamIndex = 0, forceFullTranscode = false } =
-    options;
+  const {
+    probeSummary = state.probeSummary,
+    audioStreamIndex = 0,
+    forceFullTranscode = false,
+    preferFullConvert = false,
+  } = options;
+
+  if (state.activeStreamPlayer) {
+    await state.activeStreamPlayer.destroy();
+    state.activeStreamPlayer = null;
+  }
+
+  const knownDuration = Number.isFinite(els.video.duration) ? els.video.duration : 0;
+
+  // Prefer real-time progressive MSE streaming (instant start after first 4s chunk, no full-file wait!)
+  if (!preferFullConvert && isMseSupported()) {
+    const alreadyWarm = ffmpegEngine.isLoaded;
+    showEngineOverlay(
+      `Streaming ${item.ext} video`,
+      alreadyWarm ? 'Starting real-time stream…' : 'Loading offline media engine…',
+      alreadyWarm ? 60 : 8,
+      alreadyWarm ? 'First chunk · ~1–2s' : formatFileSize(item.size)
+    );
+
+    const streamPlayer = new MseStreamPlayer(els.video, ffmpegEngine);
+    state.activeStreamPlayer = streamPlayer;
+
+    try {
+      const result = await streamPlayer.start(item.file, {
+        probeSummary,
+        audioStreamIndex,
+        forceFullTranscode,
+        knownDuration,
+        onStatus: (statusText) => {
+          if (token !== state.loadToken) return;
+          els.engineOverlaySubtitle.textContent = statusText;
+        },
+        onLoadProgress: ({ percent, detail }) => {
+          if (token !== state.loadToken) return;
+          const clamped = Math.max(4, Math.min(95, percent));
+          els.engineProgressFill.style.width = `${clamped}%`;
+          els.engineProgressPct.textContent = `${clamped}%`;
+          if (detail) els.engineProgressDetail.textContent = detail;
+        },
+        onBufferUpdate: ({ bufferedEnd, duration, complete }) => {
+          if (token !== state.loadToken) return;
+          updateTimelineUI();
+          if (complete) {
+            updateEngineBadge(`${item.ext} · Live Stream`, true);
+          } else if (duration > 0) {
+            updateEngineBadge(
+              `${item.ext} · Streaming (${formatTime(bufferedEnd)} / ${formatTime(duration)})`,
+              true
+            );
+          } else {
+            updateEngineBadge(`${item.ext} · Live Stream`, true);
+          }
+        },
+        onError: (streamErr) => {
+          if (token !== state.loadToken) return;
+          const msg = streamErr?.message || '';
+          if (msg && !msg.toLowerCase().includes('closed') && !msg.toLowerCase().includes('terminated')) {
+            showToast(`Stream notice: ${msg.slice(0, 140)}`, { duration: 4500 });
+          }
+        },
+      });
+
+      if (!result || token !== state.loadToken) {
+        await streamPlayer.destroy();
+        if (state.activeStreamPlayer === streamPlayer) state.activeStreamPlayer = null;
+        return;
+      }
+
+      hideEngineOverlay();
+      if (state.activeObjectUrl) {
+        URL.revokeObjectURL(state.activeObjectUrl);
+        state.activeObjectUrl = null;
+      }
+
+      state.engineMode = 'live-stream';
+      state.selectedAudioIndex = audioStreamIndex;
+      if (result.probeSummary) {
+        state.probeSummary = result.probeSummary;
+        registerEmbeddedSubtitles(result.probeSummary);
+      }
+
+      els.btnExportMp4.hidden = false;
+      els.video.playbackRate = state.playbackRate;
+      updateEngineBadge(`${item.ext} · Live Stream`, true);
+
+      applyResumeIfAvailable(item.file);
+      await tryPlayVideo();
+      renderMediaInfo();
+      updateMediaSession(item);
+      showToast(`Live streaming via ${result.strategy.label}`);
+      return;
+    } catch (mseErr) {
+      await streamPlayer.destroy();
+      if (state.activeStreamPlayer === streamPlayer) state.activeStreamPlayer = null;
+      if (token !== state.loadToken) return;
+      const errMsg = String(mseErr?.message || '');
+      if (errMsg.toLowerCase().includes('terminated')) {
+        hideEngineOverlay();
+        return;
+      }
+      // Gracefully fall back to full-file MP4 conversion if MSE rejected this container/codec
+      els.engineOverlaySubtitle.textContent = 'Switching to compatibility conversion…';
+    }
+  }
 
   showEngineOverlay(
-    `Preparing ${item.ext} video`,
+    `Converting ${item.ext} video`,
     'Starting offline FFmpeg WebAssembly engine…',
     4,
     formatFileSize(item.size)
@@ -616,7 +730,7 @@ async function startFfmpegPlayback(item, token, options = {}) {
       probeSummary,
       audioStreamIndex,
       forceFullTranscode,
-      knownDuration: Number.isFinite(els.video.duration) ? els.video.duration : 0,
+      knownDuration,
       onStatus: (statusText) => {
         if (token !== state.loadToken) return;
         els.engineOverlaySubtitle.textContent = statusText;
@@ -908,6 +1022,7 @@ function renderMediaInfo() {
 
   const modeLabels = {
     native: 'Native Hardware Playback',
+    'live-stream': 'Real-Time FFmpeg Stream (MSE)',
     remux: 'FFmpeg Fast Remux',
     'audio-transcode': 'FFmpeg Audio Convert',
     'full-transcode': 'FFmpeg Universal Transcode',
@@ -1220,10 +1335,21 @@ function captureScreenshot() {
   }, 'image/png');
 }
 
-function exportConvertedMp4() {
-  if (!state.convertedBlob) return;
+async function exportConvertedMp4() {
   const item = state.playlist[state.currentIndex];
-  const base = item ? getBaseName(item.name) : 'converted_video';
+  if (!item) return;
+
+  if (!state.convertedBlob) {
+    showToast('Converting full video to MP4 for download…');
+    await startFfmpegPlayback(item, state.loadToken, {
+      probeSummary: state.probeSummary,
+      audioStreamIndex: state.selectedAudioIndex,
+      preferFullConvert: true,
+    });
+    if (!state.convertedBlob) return;
+  }
+
+  const base = getBaseName(item.name);
   const url = URL.createObjectURL(state.convertedBlob);
   const a = document.createElement('a');
   a.href = url;
@@ -1528,12 +1654,16 @@ function bindEvents() {
     }
   });
 
-  // Cancel FFmpeg transcode
+  // Cancel FFmpeg stream or transcode
   els.btnCancelEngine.addEventListener('click', () => {
     state.loadToken += 1;
+    if (state.activeStreamPlayer) {
+      state.activeStreamPlayer.destroy().catch(() => {});
+      state.activeStreamPlayer = null;
+    }
     ffmpegEngine.cancel();
     hideEngineOverlay();
-    showToast('Conversion canceled');
+    showToast('Canceled');
   });
 
   // Transport controls
@@ -1851,3 +1981,13 @@ registerServiceWorker();
 registerLaunchQueue((files) => {
   ingestFiles(files, { replaceQueue: true });
 });
+
+// Silently pre-warm the offline FFmpeg engine during idle time so AVI/MPEG/MKV start immediately
+const schedulePrewarm = () => {
+  if ('requestIdleCallback' in window) {
+    window.requestIdleCallback(() => ffmpegEngine.prewarm(), { timeout: 3000 });
+  } else {
+    window.setTimeout(() => ffmpegEngine.prewarm(), 1200);
+  }
+};
+window.setTimeout(schedulePrewarm, 1000);

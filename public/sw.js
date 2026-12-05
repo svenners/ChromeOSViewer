@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'chromeos-viewer-v3';
+const CACHE_VERSION = 'chromeos-viewer-v4';
 const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 
@@ -10,6 +10,8 @@ const APP_SHELL_ASSETS = [
   './icons/icon-512.png',
   './icons/icon-64.png',
 ];
+
+const ENGINE_PRECACHE_ASSETS = ['./ffmpeg/ffmpeg-core.js', './ffmpeg/ffmpeg-core.wasm'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -32,6 +34,24 @@ self.addEventListener('activate', (event) => {
         )
       )
       .then(() => self.clients.claim())
+      .then(() => {
+        // Quietly warm offline FFmpeg engine cache in the background without blocking activation
+        caches
+          .open(RUNTIME_CACHE)
+          .then((cache) =>
+            Promise.all(
+              ENGINE_PRECACHE_ASSETS.map(async (assetUrl) => {
+                const existing = await cache.match(assetUrl);
+                if (existing) return;
+                const res = await fetch(assetUrl);
+                if (res.ok) {
+                  await cache.put(assetUrl, res);
+                }
+              })
+            )
+          )
+          .catch(() => {});
+      })
   );
 });
 
@@ -42,7 +62,6 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Cache-first for static assets & FFmpeg engine files (safely ignoring Cache quota errors)
   const isImmutableAsset =
     url.pathname.includes('/ffmpeg/') ||
     url.pathname.includes('/assets/') ||
@@ -56,12 +75,12 @@ self.addEventListener('fetch', (event) => {
 
         const response = await fetch(request);
         if (response.ok) {
-          // For large WASM binaries, avoid tee-stalling the active response stream:
-          // buffer once only if under 40MB and store quietly without blocking failure.
           const isWasm = url.pathname.endsWith('.wasm');
           if (isWasm) {
             const buf = await response.arrayBuffer();
             const headers = new Headers(response.headers);
+            headers.delete('content-encoding');
+            headers.set('content-length', String(buf.byteLength));
             const forClient = new Response(buf, { status: response.status, headers });
             const forCache = new Response(buf.slice(0), { status: response.status, headers });
             cache.put(request, forCache).catch(() => {});

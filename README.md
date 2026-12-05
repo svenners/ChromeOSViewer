@@ -7,11 +7,11 @@ An offline-ready **Progressive Web App (PWA)** video player designed for **Chrom
 ChromeOS Viewer uses a **hybrid two-tier playback engine**:
 
 1. **Native Hardware Acceleration (Instant)** — Plays browser-supported containers (`MP4`, `WebM`, `MOV`, `OGV`, and compatible `MKV`) directly via `<video>` for minimal battery and CPU usage.
-2. **Offline FFmpeg WebAssembly Engine** — Automatically kicks in for containers and codecs ChromeOS cannot natively decode (`AVI`, `MPEG-1/2`, `FLV`, `WMV`, `VOB`, `TS`, or `MKV` files with `AC-3`/`DTS`/`TrueHD` audio):
+2. **Real-Time Progressive MSE Streaming (Offline FFmpeg WebAssembly)** — Pre-cached in the Service Worker and silently pre-warmed in the background after app boot. For non-native formats (`AVI`, `MPEG-1/2`, `FLV`, `WMV`, `VOB`, `TS`, or `MKV` with `AC-3`/`DTS`/`TrueHD` audio), it streams short fragmented-MP4 chunks live into `MediaSource` so playback starts immediately without waiting for the full file to convert—with lookahead buffering, automatic memory eviction, and instant random seeking:
    - **Fast Remux** (`-c:v copy -c:a copy`) when codecs are already Chrome-compatible inside a non-native container
    - **Fast Audio Convert** (`-c:v copy -c:a aac`) for `MKV`/`AVI` files with H.264 video + AC-3/DTS audio
-   - **Universal Transcode** (`libx264` ultrafast + `aac`) for legacy MPEG-2, DivX/Xvid, MJPEG, and WMV streams
-   - Uses `WORKERFS` zero-copy mounting inside a dedicated Web Worker so large files are read directly from disk without freezing the UI, and lets you optionally **Save Converted MP4** locally.
+   - **Universal Transcode** (fast `libx264` + `aac`) for legacy MPEG-2, DivX/Xvid, MJPEG, and WMV streams
+   - Also lets you optionally **Save Converted MP4** on demand.
 
 ## Features
 

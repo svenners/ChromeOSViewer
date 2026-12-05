@@ -9,7 +9,8 @@ import {
 
 const MOUNT_DIR = '/work';
 const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB chunks for safe, low-peak-RAM main-thread reads
-const WORKERFS_THRESHOLD_BYTES = 350 * 1024 * 1024; // Only try WORKERFS for very large files (>350 MB)
+const WORKERFS_THRESHOLD_BYTES = 350 * 1024 * 1024;
+const KNOWN_WASM_UNCOMPRESSED_BYTES = 32_232_419; // Exact uncompressed size of @ffmpeg/core@0.12.10 wasm
 
 function isFileReaderSyncError(err) {
   const msg = String(err?.message || err || '').toLowerCase();
@@ -21,14 +22,22 @@ function isFileReaderSyncError(err) {
   );
 }
 
-async function fetchBinaryWithProgress(url, onProgress) {
+async function fetchBinaryWithProgress(url, onProgress, fallbackUncompressedSize = 0) {
   const res = await fetch(url, { credentials: 'same-origin' });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${url} (HTTP ${res.status})`);
   }
 
-  const total = Number(res.headers.get('content-length')) || 0;
-  if (!res.body || !total) {
+  const headerLen = Number(res.headers.get('content-length')) || 0;
+  const isCompressed = Boolean(res.headers.get('content-encoding'));
+  // When hosts (e.g., GitHub Pages) serve gzipped .wasm, Content-Length is the compressed size
+  // while getReader() yields uncompressed bytes — use the known uncompressed size to avoid >100% display.
+  const expectedTotal =
+    isCompressed || (fallbackUncompressedSize && headerLen > 0 && headerLen < fallbackUncompressedSize * 0.6)
+      ? fallbackUncompressedSize || headerLen
+      : headerLen || fallbackUncompressedSize;
+
+  if (!res.body) {
     const buf = await res.arrayBuffer();
     onProgress?.(buf.byteLength, buf.byteLength);
     return new Uint8Array(buf);
@@ -43,6 +52,7 @@ async function fetchBinaryWithProgress(url, onProgress) {
     if (done) break;
     chunks.push(value);
     loaded += value.byteLength;
+    const total = Math.max(expectedTotal, loaded);
     onProgress?.(loaded, total);
   }
 
@@ -66,6 +76,7 @@ export class FFmpegEngine {
     this.pending = new Map();
     this.progressListeners = new Set();
     this.workerFsFailed = false;
+    this.activeSessionId = 0;
   }
 
   get isLoaded() {
@@ -135,7 +146,18 @@ export class FFmpegEngine {
   }
 
   /**
-   * Loads the locally-served FFmpeg WebAssembly core on the main thread with live byte-level
+   * Silently preloads and compiles FFmpeg WebAssembly in the background so opening
+   * AVI/MPEG/MKV files has zero engine startup delay.
+   */
+  prewarm() {
+    if (this.loaded || this.loadingPromise) return;
+    this.ensureLoaded().catch(() => {
+      // Non-fatal; will retry on demand if needed
+    });
+  }
+
+  /**
+   * Loads the locally-served FFmpeg WebAssembly core on the main thread with accurate
    * progress and transfers it zero-copy into the inline Web Worker.
    */
   async ensureLoaded(onStatus, onLoadProgress) {
@@ -145,21 +167,25 @@ export class FFmpegEngine {
     this.loadingPromise = (async () => {
       let coreBlobURL = null;
       try {
-        onStatus?.('Loading offline FFmpeg engine…');
+        onStatus?.('Loading offline media engine…');
         const baseHref = window.location.href;
         const coreURL = new URL('./ffmpeg/ffmpeg-core.js', baseHref).href;
         const wasmURL = new URL('./ffmpeg/ffmpeg-core.wasm', baseHref).href;
 
         const [coreRes, wasmBinary] = await Promise.all([
           fetch(coreURL, { credentials: 'same-origin' }),
-          fetchBinaryWithProgress(wasmURL, (loaded, total) => {
-            if (total > 0) {
-              const ratio = Math.min(1, loaded / total);
-              const detail = `Engine ${formatFileSize(loaded)} / ${formatFileSize(total)}`;
-              onStatus?.(`Loading offline FFmpeg engine (${Math.round(ratio * 100)}%)…`);
-              onLoadProgress?.({ percent: Math.max(2, Math.round(ratio * 14)), detail });
-            }
-          }),
+          fetchBinaryWithProgress(
+            wasmURL,
+            (loaded, total) => {
+              if (total > 0) {
+                const ratio = Math.min(1, loaded / total);
+                const detail = `Engine ${formatFileSize(loaded)} / ${formatFileSize(total)}`;
+                onStatus?.(`Loading offline media engine (${Math.round(ratio * 100)}%)…`);
+                onLoadProgress?.({ percent: Math.max(2, Math.round(ratio * 40)), detail });
+              }
+            },
+            KNOWN_WASM_UNCOMPRESSED_BYTES
+          ),
         ]);
 
         if (!coreRes.ok) {
@@ -169,8 +195,8 @@ export class FFmpegEngine {
         const coreJs = await coreRes.text();
         coreBlobURL = URL.createObjectURL(new Blob([coreJs], { type: 'text/javascript' }));
 
-        onStatus?.('Compiling WebAssembly codecs…');
-        onLoadProgress?.({ percent: 16, detail: 'Initializing WASM…' });
+        onStatus?.('Initializing WebAssembly codecs…');
+        onLoadProgress?.({ percent: 45, detail: 'Compiling codecs…' });
 
         this.worker = this.#createWorker();
         await this.#call('LOAD', { coreBlobURL, wasmBinary }, [wasmBinary.buffer]);
@@ -198,9 +224,10 @@ export class FFmpegEngine {
   }
 
   /**
-   * Immediately terminates the active worker (cancels in-flight transcodes cleanly).
+   * Immediately terminates the active worker (cancels in-flight jobs cleanly).
    */
   cancel() {
+    this.activeSessionId += 1;
     this.#rejectAllPending(new Error('FFmpeg operation terminated'));
     if (this.worker) {
       try {
@@ -217,8 +244,6 @@ export class FFmpegEngine {
 
   /**
    * Streams a File from the main thread into FFmpeg's MEMFS in 16 MB chunks.
-   * Works reliably on ChromeOS Google Drive / Files app / FileSystemFileHandle files
-   * where FileReaderSync inside a Blob Worker throws NotReadableError.
    */
   async #stageFileInMemfs(file, onStatus) {
     const ext = getExtension(file.name) || 'bin';
@@ -251,12 +276,7 @@ export class FFmpegEngine {
     return path;
   }
 
-  /**
-   * Provides an input path inside FFmpeg's virtual filesystem.
-   * Uses reliable main-thread chunked MEMFS staging by default (safe on ChromeOS Files / DriveFS / Blob Workers),
-   * and tries WORKERFS only for very large files (>350 MB) with automatic MEMFS fallback if FileReaderSync fails.
-   */
-  async #withStagedFile(file, callback, onStatus) {
+  async #mountOrStage(file, onStatus) {
     const tryWorkerFs =
       !this.workerFsFailed &&
       (file.size || 0) > WORKERFS_THRESHOLD_BYTES &&
@@ -264,14 +284,13 @@ export class FFmpegEngine {
       file.name.length > 0;
 
     if (tryWorkerFs) {
-      let mounted = false;
       try {
         try {
           await this.#call('CREATE_DIR', { path: MOUNT_DIR });
         } catch {
           // Directory may already exist
         }
-        mounted = Boolean(
+        const mounted = Boolean(
           await this.#call('MOUNT', {
             fsType: 'WORKERFS',
             options: { files: [file] },
@@ -279,33 +298,53 @@ export class FFmpegEngine {
           })
         );
         if (mounted) {
-          return await callback(`${MOUNT_DIR}/${file.name}`);
+          return { inputPath: `${MOUNT_DIR}/${file.name}`, mounted: true, memfsPath: null };
         }
-      } catch (err) {
-        if (!isFileReaderSyncError(err)) {
-          throw err;
-        }
-        this.workerFsFailed = true;
-      } finally {
-        if (mounted) {
-          try {
-            await this.#call('UNMOUNT', { mountPoint: MOUNT_DIR });
-          } catch {
-            // Ignore cleanup
-          }
-        }
+      } catch {
+        // Fall through to MEMFS staging
       }
     }
 
     const memfsPath = await this.#stageFileInMemfs(file, onStatus);
-    try {
-      return await callback(memfsPath);
-    } finally {
+    return { inputPath: memfsPath, mounted: false, memfsPath };
+  }
+
+  async #cleanupStaged({ mounted, memfsPath }) {
+    if (mounted) {
+      try {
+        await this.#call('UNMOUNT', { mountPoint: MOUNT_DIR });
+      } catch {
+        // Ignore cleanup
+      }
+    }
+    if (memfsPath) {
       try {
         await this.#call('DELETE_FILE', { path: memfsPath });
       } catch {
         // Ignore cleanup
       }
+    }
+  }
+
+  async #withStagedFile(file, callback, onStatus) {
+    let staged = await this.#mountOrStage(file, onStatus);
+    try {
+      return await callback(staged.inputPath);
+    } catch (err) {
+      if (staged.mounted && isFileReaderSyncError(err)) {
+        this.workerFsFailed = true;
+        await this.#cleanupStaged(staged);
+        staged = {
+          inputPath: await this.#stageFileInMemfs(file, onStatus),
+          mounted: false,
+          memfsPath: null,
+        };
+        staged.memfsPath = staged.inputPath;
+        return await callback(staged.inputPath);
+      }
+      throw err;
+    } finally {
+      await this.#cleanupStaged(staged);
     }
   }
 
@@ -338,7 +377,6 @@ export class FFmpegEngine {
       }
     } catch (err) {
       if (isFileReaderSyncError(err)) throw err;
-      // Fall through to ffmpeg -i log parser
     } finally {
       try {
         await this.#call('DELETE_FILE', { path: outFile });
@@ -370,8 +408,196 @@ export class FFmpegEngine {
   }
 
   /**
-   * Remuxes or transcodes a video into a Chrome-playable MP4 Blob.
-   * Stages the input file ONCE for both probing and conversion.
+   * Opens a persistent real-time streaming session for a video file.
+   * Stages the input file once and encodes short fragmented-MP4 chunks on demand for MSE.
+   */
+  async openStreamSession(file, options = {}) {
+    const {
+      probeSummary: existingProbe = null,
+      audioStreamIndex = 0,
+      forceFullTranscode = false,
+      knownDuration = 0,
+      onStatus,
+      onLoadProgress,
+    } = options;
+
+    await this.ensureLoaded(onStatus, onLoadProgress);
+
+    const sessionId = ++this.activeSessionId;
+    let staged = await this.#mountOrStage(file, onStatus);
+    let closed = false;
+
+    const restageIfNeeded = async (err) => {
+      if (staged.mounted && isFileReaderSyncError(err)) {
+        this.workerFsFailed = true;
+        await this.#cleanupStaged(staged);
+        const memfsPath = await this.#stageFileInMemfs(file, onStatus);
+        staged = { inputPath: memfsPath, mounted: false, memfsPath };
+        return true;
+      }
+      return false;
+    };
+
+    let probeSummary = existingProbe;
+    if (!probeSummary) {
+      try {
+        probeSummary = await this.#probeAtPath(staged.inputPath, onStatus);
+      } catch (err) {
+        if (await restageIfNeeded(err)) {
+          try {
+            probeSummary = await this.#probeAtPath(staged.inputPath, onStatus);
+          } catch {
+            probeSummary = null;
+          }
+        } else {
+          probeSummary = null;
+        }
+      }
+    }
+
+    let strategy = planTranscodeStrategy(probeSummary, {
+      forceFullTranscode,
+      audioStreamIndex,
+    });
+
+    const duration = probeSummary?.duration || knownDuration || 0;
+    const hasAudio = Boolean(probeSummary?.audioStreams?.length);
+
+    const encodeSegment = async (startSec, durationSec) => {
+      if (closed || sessionId !== this.activeSessionId || !this.loaded) {
+        throw new Error('Stream session closed');
+      }
+
+      const runWithStrategy = async (activeStrategy) => {
+        const outPath = `/seg_${sessionId}_${Math.round(startSec * 100)}.mp4`;
+        const isCopyVideo = activeStrategy.mode !== 'full-transcode';
+
+        const args = [];
+        if (startSec > 0) {
+          args.push('-ss', startSec.toFixed(3));
+        }
+        args.push('-i', staged.inputPath, '-t', durationSec.toFixed(3));
+        args.push('-map', '0:v:0');
+
+        if (hasAudio && activeStrategy.audioStreamIndex >= 0) {
+          args.push('-map', `0:a:${activeStrategy.audioStreamIndex}?`);
+        }
+
+        if (isCopyVideo) {
+          args.push('-c:v', 'copy');
+          if (hasAudio && activeStrategy.audioStreamIndex >= 0) {
+            if (activeStrategy.mode === 'remux') {
+              args.push('-c:a', 'copy');
+            } else {
+              args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000');
+            }
+          } else {
+            args.push('-an');
+          }
+          args.push('-copyts', '-start_at_zero');
+        } else {
+          args.push(
+            '-vf',
+            "scale='min(1280,iw)':-2",
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'zerolatency',
+            '-profile:v',
+            'main',
+            '-crf',
+            '25',
+            '-x264-params',
+            'rc-lookahead=0:ref=1:bframes=0:subme=0:me=dia:trellis=0:aq-mode=0:weightp=0',
+            '-pix_fmt',
+            'yuv420p',
+            '-g',
+            '30',
+            '-keyint_min',
+            '30',
+            '-sc_threshold',
+            '0'
+          );
+          if (hasAudio && activeStrategy.audioStreamIndex >= 0) {
+            args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
+          } else {
+            args.push('-an');
+          }
+          args.push('-avoid_negative_ts', 'make_zero');
+        }
+
+        args.push(
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          outPath
+        );
+
+        try {
+          const exitCode = await this.#call('EXEC', { args });
+          if (exitCode !== 0) {
+            const tail = this.lastLogs.slice(-3).join(' | ');
+            throw new Error(`Segment encode failed (code ${exitCode}). ${tail}`);
+          }
+          const data = await this.#call('READ_FILE', { path: outPath });
+          if (!data || data.byteLength < 64) {
+            throw new Error('Encoded segment was empty');
+          }
+          return {
+            data: data instanceof Uint8Array ? data : new Uint8Array(data),
+            usedCopyTs: isCopyVideo,
+          };
+        } finally {
+          try {
+            await this.#call('DELETE_FILE', { path: outPath });
+          } catch {
+            // Ignore cleanup
+          }
+        }
+      };
+
+      try {
+        return await runWithStrategy(strategy);
+      } catch (err) {
+        if (await restageIfNeeded(err)) {
+          return await runWithStrategy(strategy);
+        }
+        // If stream-copy segment 0 fails (e.g. non-MP4-compatible codec in AVI/MPEG),
+        // seamlessly promote the session to universal H.264/AAC streaming.
+        if (startSec === 0 && strategy.mode !== 'full-transcode' && this.loaded) {
+          strategy = planTranscodeStrategy(probeSummary, {
+            forceFullTranscode: true,
+            audioStreamIndex,
+          });
+          return await runWithStrategy(strategy);
+        }
+        throw err;
+      }
+    };
+
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await this.#cleanupStaged(staged);
+    };
+
+    return {
+      sessionId,
+      probeSummary,
+      get strategy() {
+        return strategy;
+      },
+      duration,
+      encodeSegment,
+      close,
+    };
+  }
+
+  /**
+   * Full-file MP4 conversion (used for on-demand "Save Converted MP4" or browsers without MSE).
    */
   async preparePlayableMp4(file, options = {}) {
     const {
