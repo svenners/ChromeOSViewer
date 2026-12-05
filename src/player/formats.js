@@ -33,8 +33,8 @@ const HYBRID_INSPECT_EXTS = new Set(['mkv']);
 // Video codecs ChromeOS natively decodes inside an MP4 container
 const CHROME_SAFE_VIDEO_CODECS = new Set(['h264', 'avc1', 'vp8', 'vp9', 'av1', 'av01']);
 
-// Audio codecs ChromeOS natively decodes inside an MP4 container
-const CHROME_SAFE_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'flac']);
+// Audio codecs guaranteed to play cleanly via -c:a copy inside both native MP4 and MSE fMP4
+const CHROME_SAFE_AUDIO_CODECS = new Set(['aac']);
 
 // Subtitle codecs FFmpeg can cleanly convert to WebVTT
 const TEXT_SUBTITLE_CODECS = new Set([
@@ -178,6 +178,7 @@ export function parseProbeSummary(probeJson) {
 export function planTranscodeStrategy(probeSummary, options = {}) {
   const { forceFullTranscode = false, audioStreamIndex = 0 } = options;
   const video = probeSummary?.videoStreams?.[0] || null;
+  const definitelyNoAudio = Boolean(probeSummary && probeSummary.audioStreams.length === 0);
   const audio =
     probeSummary?.audioStreams?.[audioStreamIndex] || probeSummary?.audioStreams?.[0] || null;
 
@@ -191,7 +192,10 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
     !forceFullTranscode && Boolean(video) && CHROME_SAFE_VIDEO_CODECS.has(videoCodec) && !is10BitH264;
 
   const canCopyAudio =
-    !forceFullTranscode && (!audio || CHROME_SAFE_AUDIO_CODECS.has(audioCodec));
+    !forceFullTranscode &&
+    (definitelyNoAudio || (Boolean(audio) && CHROME_SAFE_AUDIO_CODECS.has(audioCodec)));
+
+  const targetAudioIdx = definitelyNoAudio ? -1 : audio ? audio.relativeIndex : audioStreamIndex;
 
   if (canCopyVideo && canCopyAudio) {
     return {
@@ -199,8 +203,8 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
       label: 'Fast Remux',
       description: `Lossless container remux (${videoCodec.toUpperCase()}${audioCodec ? ' + ' + audioCodec.toUpperCase() : ''})`,
       videoArgs: ['-c:v', 'copy'],
-      audioArgs: audio ? ['-c:a', 'copy'] : ['-an'],
-      audioStreamIndex: audio ? audio.relativeIndex : -1,
+      audioArgs: definitelyNoAudio ? ['-an'] : ['-c:a', 'copy'],
+      audioStreamIndex: targetAudioIdx,
       needsAudioFix: false,
     };
   }
@@ -211,8 +215,8 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
       label: 'Fast Audio Convert',
       description: `Keeping ${videoCodec.toUpperCase()} video, converting ${(audioCodec || 'audio').toUpperCase()} audio to AAC`,
       videoArgs: ['-c:v', 'copy'],
-      audioArgs: ['-c:a', 'aac', '-b:a', '192k', '-ac', '2'],
-      audioStreamIndex: audio ? audio.relativeIndex : -1,
+      audioArgs: ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'],
+      audioStreamIndex: targetAudioIdx,
       needsAudioFix: true,
     };
   }
@@ -231,8 +235,10 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
       '-pix_fmt',
       'yuv420p',
     ],
-    audioArgs: audio ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2'] : ['-an'],
-    audioStreamIndex: audio ? audio.relativeIndex : -1,
+    audioArgs: definitelyNoAudio
+      ? ['-an']
+      : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'],
+    audioStreamIndex: targetAudioIdx,
     needsAudioFix: !canCopyAudio,
   };
 }
@@ -277,7 +283,8 @@ export function formatTrackLabel(track, fallbackPrefix = 'Track') {
 }
 
 /**
- * Fallback parser extracting video/audio/subtitle stream info from `ffmpeg -i` stderr logs.
+ * Parses video/audio/subtitle stream info from `ffmpeg -v info -i ...` stderr logs.
+ * Stops at `Output #0` so output mapping lines are never double-counted.
  */
 export function parseFfmpegLogSummary(logs = []) {
   const videoStreams = [];
@@ -286,13 +293,15 @@ export function parseFfmpegLogSummary(logs = []) {
   let duration = 0;
 
   for (const line of logs) {
+    if (/^\s*Output\s+#0\b/i.test(line)) break;
+
     const durMatch = line.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
     if (durMatch) {
       duration = Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
     }
 
     const streamMatch = line.match(
-      /Stream\s+#\d+:(\d+)(?:\((\w+)\))?.*?:\s*(Video|Audio|Subtitle):\s*([a-zA-Z0-9_]+)/i
+      /Stream\s+#\d+:(\d+)(?:\[[^\]]+\])?(?:\((\w+)\))?.*?:\s*(Video|Audio|Subtitle):\s*([a-zA-Z0-9_]+)/i
     );
     if (!streamMatch) continue;
 

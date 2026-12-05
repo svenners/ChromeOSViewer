@@ -12,6 +12,17 @@ const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB chunks for safe, low-peak-RAM main
 const WORKERFS_THRESHOLD_BYTES = 350 * 1024 * 1024;
 const KNOWN_WASM_UNCOMPRESSED_BYTES = 32_232_419; // Exact uncompressed size of @ffmpeg/core@0.12.10 wasm
 
+function isWasmTrapError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('memory access out of bounds') ||
+    msg.includes('out of memory') ||
+    msg.includes('unreachable') ||
+    msg.includes('runtimeerror') ||
+    msg.includes('aborted')
+  );
+}
+
 function isFileReaderSyncError(err) {
   const msg = String(err?.message || err || '').toLowerCase();
   return (
@@ -83,6 +94,19 @@ export class FFmpegEngine {
     return this.loaded && Boolean(this.worker);
   }
 
+  #resetCorruptedWorker() {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+    this.worker = null;
+    this.loaded = false;
+    this.loadingPromise = null;
+  }
+
   #createWorker() {
     const worker = new FFmpegWorker();
 
@@ -92,7 +116,7 @@ export class FFmpegEngine {
         const text = msg.data?.message;
         if (text) {
           this.lastLogs.push(text);
-          if (this.lastLogs.length > 80) this.lastLogs.shift();
+          if (this.lastLogs.length > 120) this.lastLogs.shift();
         }
         return;
       }
@@ -105,7 +129,11 @@ export class FFmpegEngine {
       if (!entry) return;
       this.pending.delete(msg.id);
       if (msg.type === 'ERROR') {
-        entry.reject(new Error(msg.data || 'FFmpeg worker error'));
+        const err = new Error(msg.data || 'FFmpeg worker error');
+        if (isWasmTrapError(err)) {
+          this.#resetCorruptedWorker();
+        }
+        entry.reject(err);
       } else {
         entry.resolve(msg.data);
       }
@@ -348,55 +376,32 @@ export class FFmpegEngine {
     }
   }
 
+  /**
+   * Inspects streams cleanly via `ffmpeg -v info -i <file> -t 0.01 -c copy -f null -`.
+   * Avoids `@ffmpeg/core`'s non-reentrant `ffprobe` entrypoint which corrupts global log state
+   * and can trigger WASM `memory access out of bounds` traps on AVI/MKV containers.
+   */
   async #probeAtPath(inputPath, onStatus) {
     onStatus?.('Inspecting video, audio & subtitle streams…');
-    const outFile = `/probe_${Date.now()}.json`;
+    this.lastLogs = [];
 
     try {
-      const exitCode = await this.#call('FFPROBE', {
-        args: [
-          '-v',
-          'quiet',
-          '-print_format',
-          'json',
-          '-show_format',
-          '-show_streams',
-          '-o',
-          outFile,
-          inputPath,
-        ],
+      await this.#call('EXEC', {
+        args: ['-v', 'info', '-i', inputPath, '-t', '0.01', '-c', 'copy', '-f', 'null', '-'],
       });
-
-      if (exitCode === 0) {
-        const raw = await this.#call('READ_FILE', { path: outFile, encoding: 'utf8' });
-        const parsed = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
-        const summary = parseProbeSummary(parsed);
-        if (summary.videoStreams.length > 0 || summary.audioStreams.length > 0) {
-          return summary;
-        }
-      }
     } catch (err) {
-      if (isFileReaderSyncError(err)) throw err;
-    } finally {
-      try {
-        await this.#call('DELETE_FILE', { path: outFile });
-      } catch {
-        // Ignore cleanup
-      }
+      if (isFileReaderSyncError(err) || isWasmTrapError(err)) throw err;
     }
 
-    // Fallback: inspect streams via `ffmpeg -i` stderr log
-    this.lastLogs = [];
-    await this.#call('EXEC', { args: ['-i', inputPath] });
-    const fallbackSummary = parseFfmpegLogSummary(this.lastLogs);
-    if (!fallbackSummary) {
+    const summary = parseFfmpegLogSummary(this.lastLogs);
+    if (!summary) {
       throw new Error('Could not inspect media streams');
     }
-    return fallbackSummary;
+    return summary;
   }
 
   /**
-   * Probes media container & stream codecs using ffprobe (with ffmpeg -i log fallback).
+   * Probes media container & stream codecs cleanly without invoking ffprobe.
    */
   async probe(file, onStatus, onLoadProgress) {
     await this.ensureLoaded(onStatus, onLoadProgress);
@@ -443,7 +448,12 @@ export class FFmpegEngine {
       try {
         probeSummary = await this.#probeAtPath(staged.inputPath, onStatus);
       } catch (err) {
-        if (await restageIfNeeded(err)) {
+        if (isWasmTrapError(err)) {
+          // Worker was auto-reset; reload fresh worker and restage once
+          await this.ensureLoaded(onStatus, onLoadProgress);
+          staged = await this.#mountOrStage(file, onStatus);
+          probeSummary = null;
+        } else if (await restageIfNeeded(err)) {
           try {
             probeSummary = await this.#probeAtPath(staged.inputPath, onStatus);
           } catch {
@@ -461,7 +471,11 @@ export class FFmpegEngine {
     });
 
     const duration = probeSummary?.duration || knownDuration || 0;
-    const hasAudio = Boolean(probeSummary?.audioStreams?.length);
+    // Only strip audio when probe succeeded AND confirmed zero audio streams.
+    // If probeSummary is null, ALWAYS map `0:a:0?` so audio plays when present!
+    const definitelyNoAudio = Boolean(probeSummary && probeSummary.audioStreams.length === 0);
+    const includeAudio = !definitelyNoAudio;
+    const sourceWidth = probeSummary?.videoStreams?.[0]?.width || 0;
 
     const encodeSegment = async (startSec, durationSec) => {
       if (closed || sessionId !== this.activeSessionId || !this.loaded) {
@@ -471,21 +485,22 @@ export class FFmpegEngine {
       const runWithStrategy = async (activeStrategy) => {
         const outPath = `/seg_${sessionId}_${Math.round(startSec * 100)}.mp4`;
         const isCopyVideo = activeStrategy.mode !== 'full-transcode';
+        const targetAudioIdx = activeStrategy.audioStreamIndex >= 0 ? activeStrategy.audioStreamIndex : 0;
 
-        const args = [];
+        const args = ['-v', 'error'];
         if (startSec > 0) {
           args.push('-ss', startSec.toFixed(3));
         }
         args.push('-i', staged.inputPath, '-t', durationSec.toFixed(3));
         args.push('-map', '0:v:0');
 
-        if (hasAudio && activeStrategy.audioStreamIndex >= 0) {
-          args.push('-map', `0:a:${activeStrategy.audioStreamIndex}?`);
+        if (includeAudio) {
+          args.push('-map', `0:a:${targetAudioIdx}?`);
         }
 
         if (isCopyVideo) {
           args.push('-c:v', 'copy');
-          if (hasAudio && activeStrategy.audioStreamIndex >= 0) {
+          if (includeAudio) {
             if (activeStrategy.mode === 'remux') {
               args.push('-c:a', 'copy');
             } else {
@@ -496,9 +511,10 @@ export class FFmpegEngine {
           }
           args.push('-copyts', '-start_at_zero');
         } else {
+          if (sourceWidth > 1280) {
+            args.push('-vf', 'scale=1280:-2');
+          }
           args.push(
-            '-vf',
-            "scale='min(1280,iw)':-2",
             '-c:v',
             'libx264',
             '-preset',
@@ -520,7 +536,7 @@ export class FFmpegEngine {
             '-sc_threshold',
             '0'
           );
-          if (hasAudio && activeStrategy.audioStreamIndex >= 0) {
+          if (includeAudio) {
             args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
           } else {
             args.push('-an');
@@ -551,10 +567,12 @@ export class FFmpegEngine {
             usedCopyTs: isCopyVideo,
           };
         } finally {
-          try {
-            await this.#call('DELETE_FILE', { path: outPath });
-          } catch {
-            // Ignore cleanup
+          if (this.loaded) {
+            try {
+              await this.#call('DELETE_FILE', { path: outPath });
+            } catch {
+              // Ignore cleanup
+            }
           }
         }
       };
@@ -562,6 +580,9 @@ export class FFmpegEngine {
       try {
         return await runWithStrategy(strategy);
       } catch (err) {
+        if (isWasmTrapError(err)) {
+          throw err;
+        }
         if (await restageIfNeeded(err)) {
           return await runWithStrategy(strategy);
         }
@@ -630,7 +651,7 @@ export class FFmpegEngine {
             try {
               probeSummary = await this.#probeAtPath(inputPath, onStatus);
             } catch (err) {
-              if (isFileReaderSyncError(err)) throw err;
+              if (isFileReaderSyncError(err) || isWasmTrapError(err)) throw err;
               probeSummary = null;
             }
           }
@@ -663,7 +684,7 @@ export class FFmpegEngine {
             this.progressListeners.add(handleProgress);
 
             try {
-              const args = ['-i', inputPath, '-map', '0:v:0'];
+              const args = ['-v', 'error', '-i', inputPath, '-map', '0:v:0'];
 
               if (activeStrategy.audioStreamIndex >= 0) {
                 args.push('-map', `0:a:${activeStrategy.audioStreamIndex}?`);

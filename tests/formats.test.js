@@ -101,18 +101,40 @@ describe('formats & classification', () => {
     expect(formatFileSize(1024 * 1024 * 250)).toBe('250 MB');
   });
 
-  it('parses stream metadata from ffmpeg -i stderr logs as fallback', () => {
+  it('parses stream metadata from ffmpeg -v info logs and stops before Output #0', () => {
     const logs = [
       '  Duration: 00:01:32.45, start: 0.000000, bitrate: 1842 kb/s',
       '  Stream #0:0(eng): Video: h264 (High), yuv420p, 1920x1080, 23.98 fps',
       '  Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s',
       '  Stream #0:2(eng): Subtitle: subrip',
+      "Output #0, null, to 'pipe:':",
+      '  Stream #0:0(eng): Video: h264 (High), yuv420p, 1920x1080, 23.98 fps',
+      '  Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s',
     ];
     const summary = parseFfmpegLogSummary(logs);
     expect(summary?.duration).toBeCloseTo(92.45, 1);
+    expect(summary?.videoStreams).toHaveLength(1);
+    expect(summary?.audioStreams).toHaveLength(1);
     expect(summary?.videoStreams[0]).toMatchObject({ codec: 'h264', width: 1920, height: 1080, fps: 23.98 });
     expect(summary?.audioStreams[0]).toMatchObject({ codec: 'ac3', channels: 6, language: 'eng' });
     expect(summary?.subtitleStreams[0]).toMatchObject({ codec: 'subrip', extractable: true });
     expect(planTranscodeStrategy(summary).mode).toBe('audio-transcode');
+  });
+
+  it('preserves audio (never passes -an) when probeSummary is null and converts AVI MP3 to AAC', () => {
+    const unknownPlan = planTranscodeStrategy(null);
+    expect(unknownPlan.audioStreamIndex).toBe(0);
+    expect(unknownPlan.audioArgs).toContain('aac');
+    expect(unknownPlan.audioArgs).not.toContain('-an');
+
+    const aviMp3Probe = parseProbeSummary({
+      streams: [
+        { index: 0, codec_type: 'video', codec_name: 'h264', pix_fmt: 'yuv420p' },
+        { index: 1, codec_type: 'audio', codec_name: 'mp3', channels: 2 },
+      ],
+    });
+    const aviPlan = planTranscodeStrategy(aviMp3Probe);
+    expect(aviPlan.mode).toBe('audio-transcode');
+    expect(aviPlan.audioArgs).toContain('aac');
   });
 });
