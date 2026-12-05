@@ -413,6 +413,24 @@ export class FFmpegEngine {
   }
 
   /**
+   * Fast header-only probe (reads at most the first 4 MB) for instant MKV track/codec inspection
+   * without staging a multi-hundred-MB file into memory.
+   */
+  async probeHeader(file, onStatus, onLoadProgress) {
+    await this.ensureLoaded(onStatus, onLoadProgress);
+    const maxHeaderBytes = 4 * 1024 * 1024;
+    const sampleFile =
+      (file.size || 0) > maxHeaderBytes
+        ? new File([file.slice(0, maxHeaderBytes)], file.name, { type: file.type })
+        : file;
+    return this.#withStagedFile(
+      sampleFile,
+      (inputPath) => this.#probeAtPath(inputPath, onStatus),
+      onStatus
+    );
+  }
+
+  /**
    * Opens a persistent real-time streaming session for a video file.
    * Stages the input file once and encodes short fragmented-MP4 chunks on demand for MSE.
    */

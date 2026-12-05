@@ -6,6 +6,7 @@ import {
   formatTrackLabel,
   isSubtitleFile,
   isVideoFile,
+  needsNativeAudioFix,
   parseFfmpegLogSummary,
   parseProbeSummary,
   planTranscodeStrategy,
@@ -136,5 +137,16 @@ describe('formats & classification', () => {
     const aviPlan = planTranscodeStrategy(aviMp3Probe);
     expect(aviPlan.mode).toBe('audio-transcode');
     expect(aviPlan.audioArgs).toContain('aac');
+  });
+
+  it('detects MKV audio codecs needing automatic audio conversion vs native-safe codecs', () => {
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'ac3' }] })).toBe(true);
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'eac3' }] })).toBe(true);
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'dts' }] })).toBe(true);
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'truehd' }] })).toBe(true);
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'aac' }] })).toBe(false);
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'opus' }] })).toBe(false);
+    expect(needsNativeAudioFix({ audioStreams: [{ codec: 'flac' }] })).toBe(false);
+    expect(needsNativeAudioFix({ audioStreams: [] })).toBe(false);
   });
 });

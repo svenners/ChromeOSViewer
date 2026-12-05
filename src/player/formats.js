@@ -30,11 +30,14 @@ const DIRECT_NATIVE_EXTS = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
 // MKV often plays natively if H.264/VP9/AV1 + AAC/Opus, but needs probing for AC3/DTS/subtitles
 const HYBRID_INSPECT_EXTS = new Set(['mkv']);
 
-// Video codecs ChromeOS natively decodes inside an MP4 container
-const CHROME_SAFE_VIDEO_CODECS = new Set(['h264', 'avc1', 'vp8', 'vp9', 'av1', 'av01']);
+// Video codecs universally safe to -c:v copy into an MP4/fMP4 container for Chrome MSE
+const CHROME_SAFE_VIDEO_CODECS = new Set(['h264', 'avc1']);
 
 // Audio codecs guaranteed to play cleanly via -c:a copy inside both native MP4 and MSE fMP4
 const CHROME_SAFE_AUDIO_CODECS = new Set(['aac']);
+
+// Audio codecs ChromeOS natively decodes inside an HTML5 <video> MKV without needing FFmpeg
+const CHROME_NATIVE_MKV_AUDIO = new Set(['aac', 'opus', 'vorbis', 'mp3', 'flac']);
 
 // Subtitle codecs FFmpeg can cleanly convert to WebVTT
 const TEXT_SUBTITLE_CODECS = new Set([
@@ -241,6 +244,18 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
     audioStreamIndex: targetAudioIdx,
     needsAudioFix: !canCopyAudio,
   };
+}
+
+/**
+ * Returns true if the probed media has an audio stream whose codec ChromeOS cannot
+ * natively play inside HTML5 <video> (e.g., AC-3, E-AC-3, DTS, TrueHD, PCM, MP2, WMA).
+ */
+export function needsNativeAudioFix(probeSummary, audioStreamIndex = 0) {
+  const streams = probeSummary?.audioStreams;
+  if (!Array.isArray(streams) || streams.length === 0) return false;
+  const audio = streams[audioStreamIndex] || streams[0];
+  if (!audio?.codec) return false;
+  return !CHROME_NATIVE_MKV_AUDIO.has(audio.codec.toLowerCase());
 }
 
 export function formatTime(seconds) {

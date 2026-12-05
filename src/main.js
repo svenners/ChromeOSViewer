@@ -5,6 +5,7 @@ import {
   formatTime,
   formatTrackLabel,
   getBaseName,
+  needsNativeAudioFix,
   planTranscodeStrategy,
 } from './player/formats.js';
 import {
@@ -580,30 +581,48 @@ async function startNativePlayback(item, token) {
 }
 
 async function inspectHybridTracksInBackground(item, token) {
+  let switchedToFfmpeg = false;
+
+  const engageAudioFix = (reason, probe = state.probeSummary) => {
+    if (switchedToFfmpeg || token !== state.loadToken || state.engineMode !== 'native') return;
+    switchedToFfmpeg = true;
+    showToast(`${reason} — enabling audio automatically…`, { duration: 4000 });
+    startFfmpegPlayback(item, token, {
+      probeSummary: probe,
+      audioStreamIndex: state.selectedAudioIndex,
+    });
+  };
+
+  // Runtime silent-audio watchdog: if native MKV plays > 0.8s with zero decoded audio bytes, auto-fix!
+  window.setTimeout(() => {
+    if (switchedToFfmpeg || token !== state.loadToken || state.engineMode !== 'native') return;
+    const decodedAudio = els.video.webkitAudioDecodedByteCount;
+    const hasProbedAudio = !state.probeSummary || state.probeSummary.audioStreams.length > 0;
+    if (
+      typeof decodedAudio === 'number' &&
+      decodedAudio === 0 &&
+      hasProbedAudio &&
+      !els.video.paused &&
+      els.video.currentTime > 0.6
+    ) {
+      engageAudioFix('Silent MKV audio detected');
+    }
+  }, 1800);
+
   try {
-    const probe = await ffmpegEngine.probe(item.file);
+    const probe = await ffmpegEngine.probeHeader(item.file);
     if (token !== state.loadToken) return;
 
     state.probeSummary = probe;
     registerEmbeddedSubtitles(probe);
     renderMediaInfo();
 
-    const plan = planTranscodeStrategy(probe, { audioStreamIndex: state.selectedAudioIndex });
-    if (plan.needsAudioFix) {
-      const audioCodec = probe.audioStreams[0]?.codec?.toUpperCase() || 'Audio';
-      showToast(`${audioCodec} audio may be silent in Chrome.`, {
-        actionLabel: 'Fix Audio',
-        onAction: () => {
-          startFfmpegPlayback(item, state.loadToken, {
-            probeSummary: probe,
-            audioStreamIndex: state.selectedAudioIndex,
-          });
-        },
-        duration: 8500,
-      });
+    if (needsNativeAudioFix(probe, state.selectedAudioIndex)) {
+      const audioCodec = probe.audioStreams[state.selectedAudioIndex]?.codec?.toUpperCase() || 'Audio';
+      engageAudioFix(`${audioCodec} audio detected`, probe);
     }
   } catch {
-    // Non-fatal background inspection failure
+    // Non-fatal; runtime silent-audio watchdog above still protects playback
   }
 }
 
