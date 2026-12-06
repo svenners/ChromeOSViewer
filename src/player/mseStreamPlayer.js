@@ -1,5 +1,6 @@
 import { getExtension } from './formats.js';
 import {
+  extractMp4MediaFragments,
   findNextBufferedRangeAfter,
   getBufferedAhead,
   getBufferedRangeAt,
@@ -7,9 +8,11 @@ import {
 } from './mp4Probe.js';
 
 const FIRST_SEGMENT_SEC = 2;
-const NEXT_SEGMENT_SEC = 6;
-const LOOKAHEAD_TARGET_SEC = 24;
-const EVICT_BEHIND_SEC = 55;
+const COPY_SEGMENT_SEC = 14;
+const TRANSCODE_SEGMENT_SEC = 6;
+const COPY_LOOKAHEAD_SEC = 45;
+const TRANSCODE_LOOKAHEAD_SEC = 24;
+const EVICT_BEHIND_SEC = 75;
 
 export function isMseSupported() {
   return (
@@ -22,9 +25,9 @@ export function isMseSupported() {
 /**
  * Real-time progressive fMP4 streaming controller backed by FFmpeg.wasm + MediaSource Extensions.
  * - For MKV files of ANY size (including 9 GB–50 GB+ 4K HDR10/HEVC files), uses zero-copy
- *   Matroska cluster slicing + hardware HEVC stream-copy when supported by ChromeOS.
- * - Seamlessly stitches consecutive clusters (preventing 3-second micro-gap stalls) and includes
- *   an automatic MSE gap-jumper on `waiting` events.
+ *   Cue-aligned Matroska cluster slicing + hardware HEVC stream-copy when supported by ChromeOS.
+ * - Appends init segment (`ftyp+moov`) once and pure `moof+mdat` fragments thereafter so Chrome's
+ *   hardware decoder never flushes or re-initializes between chunks.
  */
 export class MseStreamPlayer {
   constructor(videoEl, ffmpegEngine) {
@@ -43,6 +46,7 @@ export class MseStreamPlayer {
     this.totalDuration = 0;
     this.loopRunning = false;
     this.wakeResolve = null;
+    this.stallTimer = null;
     this.onBufferUpdate = null;
     this.onStatus = null;
     this.onError = null;
@@ -205,6 +209,13 @@ export class MseStreamPlayer {
     this.video.addEventListener('seeking', this.boundOnSeeking);
     this.video.addEventListener('waiting', this.boundOnWaiting);
     this.video.addEventListener('playing', this.boundOnPlaying);
+    this.stallTimer = window.setInterval(() => {
+      if (this.destroyed || this.video.paused) return;
+      if (this.video.readyState < 3) {
+        this.#maybeJumpMicroGap();
+        this.#wakeLoop();
+      }
+    }, 250);
 
     this.#emitBufferUpdate(false, false);
     this.#runStreamLoop();
@@ -393,12 +404,16 @@ export class MseStreamPlayer {
           continue;
         }
 
+        const isFastCopy = this.session.strategy.mode !== 'full-transcode';
+        const lookaheadTarget = isFastCopy ? COPY_LOOKAHEAD_SEC : TRANSCODE_LOOKAHEAD_SEC;
+        const segmentWindowSec = isFastCopy ? COPY_SEGMENT_SEC : TRANSCODE_SEGMENT_SEC;
+
         const current = this.video.currentTime || 0;
         const ahead = this.sourceBuffer
           ? getBufferedAhead(this.sourceBuffer.buffered, current)
           : 0;
 
-        if (!this.justSought && ahead >= LOOKAHEAD_TARGET_SEC && (this.session.isClusterMode || this.nextStartSec > current)) {
+        if (!this.justSought && ahead >= lookaheadTarget && (this.session.isClusterMode || this.nextStartSec > current)) {
           await this.#waitForWake(1000);
           continue;
         }
@@ -413,12 +428,12 @@ export class MseStreamPlayer {
         let chunk;
         try {
           if (this.session.isClusterMode) {
-            chunk = await this.session.encodeClusterAtOffset(clusterOffset, NEXT_SEGMENT_SEC);
+            chunk = await this.session.encodeClusterAtOffset(clusterOffset, segmentWindowSec);
           } else {
             const remaining =
-              this.totalDuration > 0 ? Math.max(1, this.totalDuration - startSec) : NEXT_SEGMENT_SEC;
+              this.totalDuration > 0 ? Math.max(1, this.totalDuration - startSec) : segmentWindowSec;
             const segLen =
-              remaining <= NEXT_SEGMENT_SEC + 1.5 ? Math.ceil(remaining) + 0.5 : NEXT_SEGMENT_SEC;
+              remaining <= segmentWindowSec + 1.5 ? Math.ceil(remaining) + 0.5 : segmentWindowSec;
             chunk = await this.session.encodeSegment(startSec, segLen);
           }
         } catch (err) {
@@ -450,8 +465,11 @@ export class MseStreamPlayer {
           }
         }
 
+        // Strip duplicate ftyp/moov init boxes so Chrome's hardware decoder NEVER flushes/re-inits!
+        const mediaFragment = extractMp4MediaFragments(chunk.data);
+
         try {
-          await this.#appendChunk(chunk.data, appendOffset, chunk.usedCopyTs);
+          await this.#appendChunk(mediaFragment, appendOffset, chunk.usedCopyTs);
         } catch (appendErr) {
           if (this.destroyed) break;
           if (appendErr?.name === 'QuotaExceededError') {
@@ -478,11 +496,10 @@ export class MseStreamPlayer {
               this.#finishStream();
               break;
             }
-            this.nextStartSec = startSec + NEXT_SEGMENT_SEC;
+            this.nextStartSec = startSec + segmentWindowSec;
             this.#emitBufferUpdate(false, false);
           }
 
-          // If video had stalled waiting for this chunk, nudge past any tiny boundary gap right away
           this.#maybeJumpMicroGap();
         }
       }
@@ -495,6 +512,11 @@ export class MseStreamPlayer {
     this.destroyed = true;
     this.generation += 1;
     this.#wakeLoop();
+
+    if (this.stallTimer) {
+      clearInterval(this.stallTimer);
+      this.stallTimer = null;
+    }
 
     this.video.removeEventListener('timeupdate', this.boundOnTimeUpdate);
     this.video.removeEventListener('seeking', this.boundOnSeeking);

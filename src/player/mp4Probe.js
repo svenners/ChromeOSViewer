@@ -195,6 +195,56 @@ export function findNextBufferedRangeAfter(buffered, time, maxGapSec = 1.5) {
 }
 
 /**
+ * Strips duplicate top-level `ftyp`/`moov` init boxes and trailing `mfra` boxes from
+ * subsequent fMP4 chunks, returning only the contiguous `moof` + `mdat` media fragments.
+ * Prevents Chrome's hardware HEVC/H.264 decoder from flushing and re-initializing at chunk boundaries.
+ */
+export function extractMp4MediaFragments(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (data.byteLength < 16) return data;
+
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let pos = 0;
+  let firstMoofStart = -1;
+  let lastMediaEnd = -1;
+
+  while (pos + 8 <= data.byteLength) {
+    let size = view.getUint32(pos, false);
+    const type = String.fromCharCode(
+      data[pos + 4],
+      data[pos + 5],
+      data[pos + 6],
+      data[pos + 7]
+    );
+
+    if (size === 1 && pos + 16 <= data.byteLength) {
+      // 64-bit extended box size
+      const hi = view.getUint32(pos + 8, false);
+      const lo = view.getUint32(pos + 12, false);
+      size = hi * 4294967296 + lo;
+    } else if (size === 0) {
+      size = data.byteLength - pos;
+    }
+
+    if (size < 8 || pos + size > data.byteLength) break;
+
+    if (type === 'moof' && firstMoofStart === -1) {
+      firstMoofStart = pos;
+    }
+    if (type === 'moof' || type === 'mdat') {
+      lastMediaEnd = pos + size;
+    }
+
+    pos += size;
+  }
+
+  if (firstMoofStart >= 0 && lastMediaEnd > firstMoofStart) {
+    return data.subarray(firstMoofStart, lastMediaEnd);
+  }
+  return data;
+}
+
+/**
  * Computes how many seconds are currently buffered ahead of `time`.
  */
 export function getBufferedAhead(buffered, time) {

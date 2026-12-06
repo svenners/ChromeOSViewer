@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectFmp4MimeType,
+  extractMp4MediaFragments,
   findNextBufferedRangeAfter,
   getBufferedAhead,
   getBufferedRangeAt,
@@ -72,5 +73,32 @@ describe('mp4Probe & MSE buffer helpers', () => {
     expect(getBufferedAhead(mockBuffered, 1.5)).toBeCloseTo(1.45, 2);
     expect(findNextBufferedRangeAfter(mockBuffered, 2.95, 1.5)).toEqual({ start: 3.12, end: 9.0 });
     expect(findNextBufferedRangeAfter(mockBuffered, 9.0, 1.5)).toBeNull();
+  });
+
+  it('strips ftyp/moov init boxes and trailing mfra while preserving moof+mdat fragments', () => {
+    const makeBox = (type, payloadLen) => {
+      const size = 8 + payloadLen;
+      const buf = new Uint8Array(size);
+      new DataView(buf.buffer).setUint32(0, size, false);
+      buf.set(asciiBytes(type), 4);
+      return buf;
+    };
+    const parts = [
+      makeBox('ftyp', 8),
+      makeBox('moov', 12),
+      makeBox('moof', 10),
+      makeBox('mdat', 20),
+      makeBox('mfra', 6),
+    ];
+    const full = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+    let off = 0;
+    for (const p of parts) {
+      full.set(p, off);
+      off += p.length;
+    }
+
+    const mediaOnly = extractMp4MediaFragments(full);
+    expect(mediaOnly.byteLength).toBe(18 + 28); // moof(18) + mdat(28)
+    expect(String.fromCharCode(...mediaOnly.slice(4, 8))).toBe('moof');
   });
 });
