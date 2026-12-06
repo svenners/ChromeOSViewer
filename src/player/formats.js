@@ -179,7 +179,7 @@ export function parseProbeSummary(probeJson) {
  * Prioritizes lossless stream copy when codecs are already Chrome-compatible.
  */
 export function planTranscodeStrategy(probeSummary, options = {}) {
-  const { forceFullTranscode = false, audioStreamIndex = 0 } = options;
+  const { forceFullTranscode = false, audioStreamIndex = 0, allowHevcCopy = false } = options;
   const video = probeSummary?.videoStreams?.[0] || null;
   const definitelyNoAudio = Boolean(probeSummary && probeSummary.audioStreams.length === 0);
   const audio =
@@ -191,8 +191,13 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
 
   // 10-bit H.264 (yuv420p10le) is not universally supported in hardware decoders
   const is10BitH264 = videoCodec === 'h264' && pixFmt.includes('10');
+  const isHevc = videoCodec === 'hevc' || videoCodec === 'h265';
   const canCopyVideo =
-    !forceFullTranscode && Boolean(video) && CHROME_SAFE_VIDEO_CODECS.has(videoCodec) && !is10BitH264;
+    !forceFullTranscode &&
+    Boolean(video) &&
+    ((CHROME_SAFE_VIDEO_CODECS.has(videoCodec) && !is10BitH264) || (allowHevcCopy && isHevc));
+
+  const copyVideoArgs = isHevc ? ['-c:v', 'copy', '-tag:v', 'hvc1'] : ['-c:v', 'copy'];
 
   const canCopyAudio =
     !forceFullTranscode &&
@@ -205,7 +210,7 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
       mode: 'remux',
       label: 'Fast Remux',
       description: `Lossless container remux (${videoCodec.toUpperCase()}${audioCodec ? ' + ' + audioCodec.toUpperCase() : ''})`,
-      videoArgs: ['-c:v', 'copy'],
+      videoArgs: copyVideoArgs,
       audioArgs: definitelyNoAudio ? ['-an'] : ['-c:a', 'copy'],
       audioStreamIndex: targetAudioIdx,
       needsAudioFix: false,
@@ -217,7 +222,7 @@ export function planTranscodeStrategy(probeSummary, options = {}) {
       mode: 'audio-transcode',
       label: 'Fast Audio Convert',
       description: `Keeping ${videoCodec.toUpperCase()} video, converting ${(audioCodec || 'audio').toUpperCase()} audio to AAC`,
-      videoArgs: ['-c:v', 'copy'],
+      videoArgs: copyVideoArgs,
       audioArgs: ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'],
       audioStreamIndex: targetAudioIdx,
       needsAudioFix: true,

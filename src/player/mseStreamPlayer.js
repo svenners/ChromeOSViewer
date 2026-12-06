@@ -1,9 +1,14 @@
 import { getExtension } from './formats.js';
-import { detectFmp4MimeType, getBufferedAhead, getBufferedRangeAt } from './mp4Probe.js';
+import {
+  findNextBufferedRangeAfter,
+  getBufferedAhead,
+  getBufferedRangeAt,
+  resolveSupportedMseMime,
+} from './mp4Probe.js';
 
 const FIRST_SEGMENT_SEC = 2;
 const NEXT_SEGMENT_SEC = 6;
-const LOOKAHEAD_TARGET_SEC = 20;
+const LOOKAHEAD_TARGET_SEC = 24;
 const EVICT_BEHIND_SEC = 55;
 
 export function isMseSupported() {
@@ -16,9 +21,10 @@ export function isMseSupported() {
 
 /**
  * Real-time progressive fMP4 streaming controller backed by FFmpeg.wasm + MediaSource Extensions.
- * - For MKV files of ANY size (including 9 GB–50 GB+ files), uses zero-copy Matroska cluster slicing
- *   so only ~5–20 MB is read from disk at a time.
- * - For AVI, MPEG, FLV, WMV, TS, VOB files, stages once and streams short fragmented-MP4 chunks on demand.
+ * - For MKV files of ANY size (including 9 GB–50 GB+ 4K HDR10/HEVC files), uses zero-copy
+ *   Matroska cluster slicing + hardware HEVC stream-copy when supported by ChromeOS.
+ * - Seamlessly stitches consecutive clusters (preventing 3-second micro-gap stalls) and includes
+ *   an automatic MSE gap-jumper on `waiting` events.
  */
 export class MseStreamPlayer {
   constructor(videoEl, ffmpegEngine) {
@@ -32,14 +38,25 @@ export class MseStreamPlayer {
     this.generation = 0;
     this.nextStartSec = 0;
     this.nextClusterOffset = -1;
+    this.lastAppendedEndSec = 0;
+    this.justSought = false;
     this.totalDuration = 0;
     this.loopRunning = false;
     this.wakeResolve = null;
     this.onBufferUpdate = null;
     this.onStatus = null;
     this.onError = null;
-    this.boundOnTimeUpdate = () => this.#wakeLoop();
+    this.boundOnTimeUpdate = () => {
+      this.#wakeLoop();
+      this.#maybeJumpMicroGap();
+    };
     this.boundOnSeeking = () => this.#handleSeeking();
+    this.boundOnWaiting = () => {
+      this.#wakeLoop();
+      this.#maybeJumpMicroGap();
+      this.#emitBufferUpdate(false, true);
+    };
+    this.boundOnPlaying = () => this.#emitBufferUpdate(false, false);
   }
 
   /**
@@ -74,7 +91,6 @@ export class MseStreamPlayer {
           onLoadProgress,
         });
       } catch {
-        // Fall back to regular session for small/unusual MKVs if cluster parser fails
         this.session = await this.ffmpeg.openStreamSession(file, {
           probeSummary,
           audioStreamIndex,
@@ -102,14 +118,13 @@ export class MseStreamPlayer {
 
     this.totalDuration = this.session.duration || knownDuration || 0;
 
-    // Encode Segment 0 first so we can inspect its exact init box codecs before creating SourceBuffer
     const initialLen =
       this.totalDuration > 0 && this.totalDuration <= FIRST_SEGMENT_SEC + 2
         ? Math.ceil(this.totalDuration) + 1
         : FIRST_SEGMENT_SEC;
 
     onStatus?.(`Starting live stream (${this.session.strategy.label})…`);
-    const firstChunk = this.session.isClusterMode
+    let firstChunk = this.session.isClusterMode
       ? await this.session.encodeClusterAtOffset(
           this.session.reader.firstClusterOffset,
           initialLen
@@ -118,7 +133,25 @@ export class MseStreamPlayer {
 
     if (this.destroyed) return null;
 
-    const mimeType = detectFmp4MimeType(firstChunk.data);
+    let mimeType = resolveSupportedMseMime(firstChunk.data);
+
+    // If hardware-copied codec (e.g. Dolby Vision HEVC profile) is rejected by this Chromebook's MSE,
+    // automatically fall back to universal H.264 transcoding for Segment 0 and subsequent chunks.
+    if (!MediaSource.isTypeSupported(mimeType) && this.session.strategy.mode !== 'full-transcode') {
+      onStatus?.('Hardware codec unsupported — switching to H.264 stream…');
+      if (typeof this.session.promoteToFullTranscode === 'function') {
+        this.session.promoteToFullTranscode();
+        firstChunk = this.session.isClusterMode
+          ? await this.session.encodeClusterAtOffset(
+              this.session.reader.firstClusterOffset,
+              initialLen
+            )
+          : await this.session.encodeSegment(0, initialLen);
+        if (this.destroyed) return null;
+        mimeType = resolveSupportedMseMime(firstChunk.data);
+      }
+    }
+
     if (!MediaSource.isTypeSupported(mimeType)) {
       throw new Error(`Browser MSE does not support codec ${mimeType}`);
     }
@@ -151,6 +184,9 @@ export class MseStreamPlayer {
 
     const firstStartSec = firstChunk.startTimeSec ?? 0;
     await this.#appendChunk(firstChunk.data, firstStartSec, firstChunk.usedCopyTs);
+    if (this.sourceBuffer.buffered.length > 0) {
+      this.lastAppendedEndSec = this.sourceBuffer.buffered.end(this.sourceBuffer.buffered.length - 1);
+    }
 
     if (this.session.isClusterMode) {
       this.nextClusterOffset = firstChunk.hasMore ? firstChunk.nextOffset : -1;
@@ -167,8 +203,10 @@ export class MseStreamPlayer {
 
     this.video.addEventListener('timeupdate', this.boundOnTimeUpdate);
     this.video.addEventListener('seeking', this.boundOnSeeking);
+    this.video.addEventListener('waiting', this.boundOnWaiting);
+    this.video.addEventListener('playing', this.boundOnPlaying);
 
-    this.#emitBufferUpdate();
+    this.#emitBufferUpdate(false, false);
     this.#runStreamLoop();
 
     return {
@@ -177,6 +215,19 @@ export class MseStreamPlayer {
       probeSummary: this.session.probeSummary,
       mimeType,
     };
+  }
+
+  /**
+   * Smoothly nudges past tiny MSE cluster/B-frame micro-gaps (e.g. 50–400ms) so playback never stalls.
+   */
+  #maybeJumpMicroGap() {
+    if (this.destroyed || !this.sourceBuffer || this.video.paused) return;
+    if (this.video.readyState >= 3) return;
+    const current = this.video.currentTime || 0;
+    const nextRange = findNextBufferedRangeAfter(this.sourceBuffer.buffered, current, 1.5);
+    if (nextRange) {
+      this.video.currentTime = nextRange.start + 0.02;
+    }
   }
 
   async #waitForBufferIdle() {
@@ -251,7 +302,7 @@ export class MseStreamPlayer {
       } catch {
         // Ignore if already ended
       }
-      this.#emitBufferUpdate(true);
+      this.#emitBufferUpdate(true, false);
     };
     if (this.sourceBuffer?.updating) {
       this.sourceBuffer.addEventListener('updateend', end, { once: true });
@@ -260,7 +311,7 @@ export class MseStreamPlayer {
     }
   }
 
-  #emitBufferUpdate(complete = false) {
+  #emitBufferUpdate(complete = false, isBuffering = false) {
     if (!this.onBufferUpdate || !this.sourceBuffer) return;
     const buffered = this.sourceBuffer.buffered;
     const bufferedEnd = buffered.length > 0 ? buffered.end(buffered.length - 1) : 0;
@@ -270,6 +321,7 @@ export class MseStreamPlayer {
       aheadSec: getBufferedAhead(buffered, current),
       duration: this.totalDuration || bufferedEnd,
       complete,
+      isBuffering,
     });
   }
 
@@ -308,8 +360,8 @@ export class MseStreamPlayer {
       return;
     }
 
-    // Jump streaming cursor directly to seek position
     this.generation += 1;
+    this.justSought = true;
     if (this.session?.isClusterMode) {
       this.nextClusterOffset = this.session.reader.findClusterOffsetForTime(target);
     } else {
@@ -346,7 +398,7 @@ export class MseStreamPlayer {
           ? getBufferedAhead(this.sourceBuffer.buffered, current)
           : 0;
 
-        if (ahead >= LOOKAHEAD_TARGET_SEC && (this.session.isClusterMode || this.nextStartSec > current)) {
+        if (!this.justSought && ahead >= LOOKAHEAD_TARGET_SEC && (this.session.isClusterMode || this.nextStartSec > current)) {
           await this.#waitForWake(1000);
           continue;
         }
@@ -388,7 +440,16 @@ export class MseStreamPlayer {
           break;
         }
 
-        const appendOffset = this.session.isClusterMode ? chunk.startTimeSec : startSec;
+        let appendOffset = this.session.isClusterMode ? chunk.startTimeSec : startSec;
+
+        // Stitch consecutive segments seamlessly with zero micro-gap!
+        if (!this.justSought && !chunk.usedCopyTs && this.lastAppendedEndSec > 0) {
+          const delta = appendOffset - this.lastAppendedEndSec;
+          if (delta > 0 && delta <= 0.5) {
+            appendOffset = this.lastAppendedEndSec;
+          }
+        }
+
         try {
           await this.#appendChunk(chunk.data, appendOffset, chunk.usedCopyTs);
         } catch (appendErr) {
@@ -402,9 +463,15 @@ export class MseStreamPlayer {
         }
 
         if (myGen === this.generation) {
+          this.justSought = false;
+          const range = getBufferedRangeAt(this.sourceBuffer.buffered, appendOffset + 0.25, 0.8);
+          if (range) {
+            this.lastAppendedEndSec = range.end;
+          }
+
           if (this.session.isClusterMode) {
             this.nextClusterOffset = chunk.hasMore ? chunk.nextOffset : -1;
-            this.#emitBufferUpdate(!chunk.hasMore);
+            this.#emitBufferUpdate(!chunk.hasMore, false);
           } else {
             const bufferedRange = getBufferedRangeAt(this.sourceBuffer.buffered, startSec + 0.5, 1.5);
             if (this.totalDuration <= 0 && bufferedRange && bufferedRange.end <= startSec + 0.2) {
@@ -412,8 +479,11 @@ export class MseStreamPlayer {
               break;
             }
             this.nextStartSec = startSec + NEXT_SEGMENT_SEC;
-            this.#emitBufferUpdate(false);
+            this.#emitBufferUpdate(false, false);
           }
+
+          // If video had stalled waiting for this chunk, nudge past any tiny boundary gap right away
+          this.#maybeJumpMicroGap();
         }
       }
     } finally {
@@ -428,6 +498,8 @@ export class MseStreamPlayer {
 
     this.video.removeEventListener('timeupdate', this.boundOnTimeUpdate);
     this.video.removeEventListener('seeking', this.boundOnSeeking);
+    this.video.removeEventListener('waiting', this.boundOnWaiting);
+    this.video.removeEventListener('playing', this.boundOnPlaying);
 
     if (this.objectUrl) {
       URL.revokeObjectURL(this.objectUrl);

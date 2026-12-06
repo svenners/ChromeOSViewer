@@ -149,4 +149,20 @@ describe('formats & classification', () => {
     expect(needsNativeAudioFix({ audioStreams: [{ codec: 'flac' }] })).toBe(false);
     expect(needsNativeAudioFix({ audioStreams: [] })).toBe(false);
   });
+
+  it('uses lossless HEVC copy (-tag:v hvc1) + AAC convert when hardware HEVC MSE is supported', () => {
+    const hevcEac3Probe = parseProbeSummary({
+      streams: [
+        { index: 0, codec_type: 'video', codec_name: 'hevc', width: 3840, height: 2160, pix_fmt: 'yuv420p10le' },
+        { index: 1, codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng' } },
+      ],
+    });
+    const hwPlan = planTranscodeStrategy(hevcEac3Probe, { allowHevcCopy: true });
+    expect(hwPlan.mode).toBe('audio-transcode');
+    expect(hwPlan.videoArgs).toEqual(['-c:v', 'copy', '-tag:v', 'hvc1']);
+    expect(hwPlan.audioArgs).toContain('aac');
+
+    const swPlan = planTranscodeStrategy(hevcEac3Probe, { allowHevcCopy: false });
+    expect(swPlan.mode).toBe('full-transcode');
+  });
 });

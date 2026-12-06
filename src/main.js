@@ -748,10 +748,12 @@ async function startFfmpegPlayback(item, token, options = {}) {
           els.engineProgressPct.textContent = `${clamped}%`;
           if (detail) els.engineProgressDetail.textContent = detail;
         },
-        onBufferUpdate: ({ bufferedEnd, duration, complete }) => {
+        onBufferUpdate: ({ bufferedEnd, duration, complete, isBuffering }) => {
           if (token !== state.loadToken) return;
           updateTimelineUI();
-          if (complete) {
+          if (isBuffering && !complete) {
+            updateEngineBadge(`${item.ext} · Buffering next chunk…`, true);
+          } else if (complete) {
             updateEngineBadge(`${item.ext} · Live Stream`, true);
           } else if (duration > 0) {
             updateEngineBadge(

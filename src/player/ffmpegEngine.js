@@ -6,6 +6,7 @@ import {
   planTranscodeStrategy,
 } from './formats.js';
 import { MkvClusterReader } from './mkvClusterReader.js';
+import { browserSupportsHevcMse } from './mp4Probe.js';
 
 const MOUNT_DIR = '/work';
 const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB chunks for safe, low-peak-RAM main-thread reads
@@ -539,6 +540,7 @@ export class FFmpegEngine {
     let strategy = planTranscodeStrategy(probeSummary, {
       forceFullTranscode,
       audioStreamIndex,
+      allowHevcCopy: browserSupportsHevcMse(),
     });
 
     const duration = reader.durationSec || probeSummary?.duration || knownDuration || 0;
@@ -578,7 +580,7 @@ export class FFmpegEngine {
         }
 
         if (isCopyVideo) {
-          args.push('-c:v', 'copy');
+          args.push(...activeStrategy.videoArgs);
           if (includeAudio) {
             args.push(
               ...(activeStrategy.mode === 'remux'
@@ -589,7 +591,9 @@ export class FFmpegEngine {
             args.push('-an');
           }
         } else {
-          if (sourceWidth > 1280) {
+          if (sourceWidth > 1920) {
+            args.push('-vf', 'scale=960:-2');
+          } else if (sourceWidth > 1280) {
             args.push('-vf', 'scale=1280:-2');
           }
           args.push(
@@ -602,7 +606,7 @@ export class FFmpegEngine {
             '-profile:v',
             'main',
             '-crf',
-            '25',
+            '26',
             '-x264-params',
             'rc-lookahead=0:ref=1:bframes=0:subme=0:me=dia:trellis=0:aq-mode=0:weightp=0',
             '-pix_fmt',
@@ -690,6 +694,12 @@ export class FFmpegEngine {
       probeSummary,
       get strategy() {
         return strategy;
+      },
+      promoteToFullTranscode: () => {
+        strategy = planTranscodeStrategy(probeSummary, {
+          forceFullTranscode: true,
+          audioStreamIndex,
+        });
       },
       duration,
       encodeSegment: (startSec, durationSec) => encodeClusterAt(startSec, durationSec, false),

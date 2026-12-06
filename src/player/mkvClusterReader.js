@@ -23,7 +23,7 @@ const ID_CUE_CLUSTER_POSITION = 0xf1;
 const ID_CLUSTER = 0x1f43b675;
 const ID_CLUSTER_TIMESTAMP = 0xe7;
 
-const MAX_CLUSTER_SLICE_BYTES = 24 * 1024 * 1024; // Cap single slice to 24 MB for safe WASM memory
+const MAX_CLUSTER_SLICE_BYTES = 48 * 1024 * 1024; // Support high-bitrate 4K clusters (15–45 MB)
 const TARGET_CLUSTER_WINDOW_SEC = 6;
 
 // Segment header with unknown size (0x01FFFFFFFFFFFFFF) so any appended cluster(s) form a valid MKV
@@ -365,36 +365,59 @@ export class MkvClusterReader {
   }
 
   /**
-   * Inspects a Cluster header at `offset` to find its exact size and timestamp.
+   * Inspects the next Cluster header starting at or after `offset`, skipping any intervening
+   * non-cluster EBML elements (such as Void padding, Tags, Attachments, or SeekHead).
    */
   async readClusterInfoAt(offset) {
-    if (offset >= this.fileSize - 8) return null;
-    const head = await readSlice(this.file, offset, 64);
-    const idInfo = readEbmlId(head, 0);
-    if (!idInfo || idInfo.id !== ID_CLUSTER) return null;
-    const sizeInfo = readEbmlSize(head, idInfo.length);
-    if (!sizeInfo) return null;
+    let pos = offset;
+    for (let hop = 0; hop < 32 && pos < this.fileSize - 8; hop += 1) {
+      const head = await readSlice(this.file, pos, 64);
+      const idInfo = readEbmlId(head, 0);
+      if (!idInfo) break;
+      const sizeInfo = readEbmlSize(head, idInfo.length);
+      if (!sizeInfo) break;
 
-    const dataStart = idInfo.length + sizeInfo.length;
-    const endOffset = sizeInfo.unknown
-      ? this.fileSize
-      : Math.min(this.fileSize, offset + dataStart + sizeInfo.size);
+      const dataStart = idInfo.length + sizeInfo.length;
+      const endOffset = sizeInfo.unknown
+        ? this.fileSize
+        : Math.min(this.fileSize, pos + dataStart + sizeInfo.size);
 
-    let timeSec = 0;
-    iterateChildren(head, dataStart, head.length, (child) => {
-      if (child.id === ID_CLUSTER_TIMESTAMP) {
-        const rawTs = readUint(head, child.dataStart, child.dataEnd - child.dataStart);
-        timeSec = (rawTs * this.timestampScale) / 1e9;
-        return true;
+      if (idInfo.id !== ID_CLUSTER) {
+        if (sizeInfo.unknown || endOffset <= pos) break;
+        pos = endOffset;
+        continue;
       }
-    });
 
-    return {
-      offset,
-      endOffset,
-      byteLength: endOffset - offset,
-      timeSec,
-    };
+      let timeSec = 0;
+      iterateChildren(head, dataStart, head.length, (child) => {
+        if (child.id === ID_CLUSTER_TIMESTAMP) {
+          const rawTs = readUint(head, child.dataStart, child.dataEnd - child.dataStart);
+          timeSec = (rawTs * this.timestampScale) / 1e9;
+          return true;
+        }
+      });
+
+      return {
+        offset: pos,
+        endOffset,
+        byteLength: endOffset - pos,
+        timeSec,
+      };
+    }
+
+    return null;
+  }
+
+  /**
+   * Finds the next known Cue cluster offset strictly after `offset` as a resilient fallback.
+   */
+  findNextCueOffsetAfter(offset) {
+    for (let i = 0; i < this.cues.length; i += 1) {
+      if (this.cues[i].offset > offset) {
+        return this.cues[i].offset;
+      }
+    }
+    return -1;
   }
 
   /**
@@ -429,18 +452,21 @@ export class MkvClusterReader {
     const first = await this.readClusterInfoAt(startOffset);
     if (!first) return null;
 
+    const actualStart = first.offset;
     let endOffset = first.endOffset;
     let lastTimeSec = first.timeSec;
     let clusterCount = 1;
 
     while (
       endOffset < this.fileSize - 16 &&
-      endOffset - startOffset < MAX_CLUSTER_SLICE_BYTES &&
+      endOffset - actualStart < MAX_CLUSTER_SLICE_BYTES &&
       lastTimeSec - first.timeSec < targetWindowSec
     ) {
       const next = await this.readClusterInfoAt(endOffset);
       if (!next) break;
-      if (next.endOffset - startOffset > MAX_CLUSTER_SLICE_BYTES && clusterCount >= 1) {
+      // Only include contiguous clusters in one raw slice; stop if a non-cluster gap intervened
+      if (next.offset !== endOffset) break;
+      if (next.endOffset - actualStart > MAX_CLUSTER_SLICE_BYTES && clusterCount >= 1) {
         break;
       }
       endOffset = next.endOffset;
@@ -448,20 +474,27 @@ export class MkvClusterReader {
       clusterCount += 1;
     }
 
-    // Peek at the next cluster timestamp to estimate this window's exact end time
+    // Peek at the next cluster (skipping Void/Tags or using Cues index) to determine exact continuation
+    let after = await this.readClusterInfoAt(endOffset);
+    if (!after) {
+      const nextCueOff = this.findNextCueOffsetAfter(endOffset - 1);
+      if (nextCueOff > actualStart) {
+        after = await this.readClusterInfoAt(nextCueOff);
+      }
+    }
+
     let windowEndTimeSec = this.durationSec || lastTimeSec + targetWindowSec;
-    const after = await this.readClusterInfoAt(endOffset);
     if (after && after.timeSec > first.timeSec) {
       windowEndTimeSec = after.timeSec;
     }
 
-    const clusterPayload = await readSlice(this.file, startOffset, endOffset - startOffset);
+    const clusterPayload = await readSlice(this.file, actualStart, endOffset - actualStart);
     const miniMkv = concatBytes([this.miniHeader, clusterPayload]);
 
     return {
       miniMkv,
-      startOffset,
-      nextOffset: endOffset,
+      startOffset: actualStart,
+      nextOffset: after ? after.offset : endOffset,
       startTimeSec: first.timeSec,
       endTimeSec: windowEndTimeSec,
       hasMore: Boolean(after),
