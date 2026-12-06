@@ -1,28 +1,34 @@
 /**
  * Provides clean 0%–200% audio boost via Web Audio API GainNode.
- * Lazily attaches to the HTMLMediaElement only when boost > 1 or resumed on user gesture.
+ * Supports both the primary <video> element and any synchronized companion <audio> element.
  */
 export class AudioBoostController {
   constructor(videoElement) {
     this.video = videoElement;
     this.context = null;
-    this.source = null;
     this.gainNode = null;
+    this.attachedElements = new WeakSet();
     this.gain = 1;
   }
 
-  ensureAttached() {
-    if (this.context) return true;
+  ensureAttached(mediaElement = this.video) {
+    if (!mediaElement) return false;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return false;
 
     try {
-      this.context = new AudioCtx();
-      this.source = this.context.createMediaElementSource(this.video);
-      this.gainNode = this.context.createGain();
-      this.gainNode.gain.value = this.gain;
-      this.source.connect(this.gainNode);
-      this.gainNode.connect(this.context.destination);
+      if (!this.context) {
+        this.context = new AudioCtx();
+        this.gainNode = this.context.createGain();
+        this.gainNode.gain.value = this.gain;
+        this.gainNode.connect(this.context.destination);
+      }
+
+      if (!this.attachedElements.has(mediaElement)) {
+        const source = this.context.createMediaElementSource(mediaElement);
+        source.connect(this.gainNode);
+        this.attachedElements.add(mediaElement);
+      }
       return true;
     } catch {
       return false;
@@ -39,12 +45,12 @@ export class AudioBoostController {
     }
   }
 
-  setBoost(multiplier) {
+  setBoost(multiplier, activeElement = this.video) {
     const clamped = Math.max(1, Math.min(2, Number(multiplier) || 1));
     this.gain = clamped;
 
     if (clamped > 1) {
-      this.ensureAttached();
+      this.ensureAttached(activeElement);
     }
 
     if (this.gainNode) {

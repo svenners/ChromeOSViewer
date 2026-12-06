@@ -23,6 +23,7 @@ import {
 } from './player/storage.js';
 import { FFmpegEngine } from './player/ffmpegEngine.js';
 import { isMseSupported, MseStreamPlayer } from './player/mseStreamPlayer.js';
+import { MkvAudioCompanion } from './player/mkvAudioCompanion.js';
 import { AudioBoostController } from './player/audioBoost.js';
 import {
   buildFilePickerAccept,
@@ -138,8 +139,9 @@ const state = {
   loadToken: 0,
   activeObjectUrl: null,
   activeStreamPlayer: null,
+  activeAudioCompanion: null,
   convertedBlob: null,
-  engineMode: 'idle', // 'idle' | 'native' | 'live-stream' | 'remux' | 'audio-transcode' | 'full-transcode'
+  engineMode: 'idle', // 'idle' | 'native' | 'native-audio-companion' | 'live-stream' | 'remux' | 'audio-transcode' | 'full-transcode'
   probeSummary: null,
   selectedAudioIndex: 0,
   subtitles: [], // [{ id, label, source: 'external'|'embedded', vttText?, streamIndex?, url? }]
@@ -465,6 +467,10 @@ function cleanupMediaResources() {
     state.activeStreamPlayer.destroy().catch(() => {});
     state.activeStreamPlayer = null;
   }
+  if (state.activeAudioCompanion) {
+    state.activeAudioCompanion.destroy().catch(() => {});
+    state.activeAudioCompanion = null;
+  }
 
   els.video.pause();
   els.video.removeAttribute('src');
@@ -580,22 +586,87 @@ async function startNativePlayback(item, token) {
   }
 }
 
-async function inspectHybridTracksInBackground(item, token) {
-  let switchedToFfmpeg = false;
+async function startMkvAudioCompanion(item, token, audioStreamIndex = 0) {
+  if (state.activeAudioCompanion) {
+    await state.activeAudioCompanion.destroy();
+    state.activeAudioCompanion = null;
+  }
 
-  const engageAudioFix = (reason, probe = state.probeSummary) => {
-    if (switchedToFfmpeg || token !== state.loadToken || state.engineMode !== 'native') return;
-    switchedToFfmpeg = true;
-    showToast(`${reason} — enabling audio automatically…`, { duration: 4000 });
-    startFfmpegPlayback(item, token, {
+  const companion = new MkvAudioCompanion(els.video, ffmpegEngine);
+  state.activeAudioCompanion = companion;
+
+  try {
+    updateEngineBadge(`${item.ext} · Starting Audio…`, true);
+    const baseVolume = Math.min(1, state.effectiveVolume);
+    const isMuted = state.effectiveVolume === 0;
+
+    await companion.start(item.file, {
+      audioStreamIndex,
+      volume: baseVolume,
+      muted: isMuted,
+      onStatus: (msg) => {
+        if (token !== state.loadToken) return;
+        updateEngineBadge(`${item.ext} · ${msg.slice(0, 24)}`, true);
+      },
+      onBufferUpdate: ({ complete }) => {
+        if (token !== state.loadToken) return;
+        updateEngineBadge(
+          complete ? `${item.ext} · Native + Audio` : `${item.ext} · Native + Live Audio`,
+          true
+        );
+      },
+      onError: (err) => {
+        if (token !== state.loadToken) return;
+        const msg = err?.message || '';
+        if (msg && !msg.toLowerCase().includes('closed') && !msg.toLowerCase().includes('terminated')) {
+          showToast(`Audio stream notice: ${msg.slice(0, 140)}`, { duration: 4500 });
+        }
+      },
+    });
+
+    if (token !== state.loadToken || state.activeAudioCompanion !== companion) {
+      await companion.destroy();
+      return false;
+    }
+
+    state.engineMode = 'native-audio-companion';
+    state.selectedAudioIndex = audioStreamIndex;
+    applyVolumeLevel(state.effectiveVolume, false);
+    updateEngineBadge(`${item.ext} · Native + Live Audio`, true);
+    renderMediaInfo();
+    showToast('Live AAC audio synced (zero-copy native video)');
+    return true;
+  } catch {
+    await companion.destroy();
+    if (state.activeAudioCompanion === companion) state.activeAudioCompanion = null;
+    els.video.muted = state.effectiveVolume === 0;
+    return false;
+  }
+}
+
+async function inspectHybridTracksInBackground(item, token) {
+  let switchedAudio = false;
+
+  const engageAudioFix = async (reason, probe = state.probeSummary) => {
+    if (switchedAudio || token !== state.loadToken || state.engineMode !== 'native') return;
+    switchedAudio = true;
+    showToast(`${reason} — starting live synced audio…`, { duration: 3600 });
+
+    // Prefer zero-copy MkvAudioCompanion: keeps native hardware <video> directly from disk
+    // (works effortlessly on 9 GB–50 GB+ 4K/1080p MKVs!) while streaming synced AAC audio.
+    const companionOk = await startMkvAudioCompanion(item, token, state.selectedAudioIndex);
+    if (companionOk || token !== state.loadToken) return;
+
+    // Fallback to full cluster-sliced MSE video+audio stream if companion could not start
+    await startFfmpegPlayback(item, token, {
       probeSummary: probe,
       audioStreamIndex: state.selectedAudioIndex,
     });
   };
 
-  // Runtime silent-audio watchdog: if native MKV plays > 0.8s with zero decoded audio bytes, auto-fix!
+  // Runtime silent-audio watchdog: if native MKV plays > 0.6s with zero decoded audio bytes, auto-fix!
   window.setTimeout(() => {
-    if (switchedToFfmpeg || token !== state.loadToken || state.engineMode !== 'native') return;
+    if (switchedAudio || token !== state.loadToken || state.engineMode !== 'native') return;
     const decodedAudio = els.video.webkitAudioDecodedByteCount;
     const hasProbedAudio = !state.probeSummary || state.probeSummary.audioStreams.length > 0;
     if (
@@ -619,7 +690,7 @@ async function inspectHybridTracksInBackground(item, token) {
 
     if (needsNativeAudioFix(probe, state.selectedAudioIndex)) {
       const audioCodec = probe.audioStreams[state.selectedAudioIndex]?.codec?.toUpperCase() || 'Audio';
-      engageAudioFix(`${audioCodec} audio detected`, probe);
+      await engageAudioFix(`${audioCodec} audio detected`, probe);
     }
   } catch {
     // Non-fatal; runtime silent-audio watchdog above still protects playback
@@ -633,6 +704,12 @@ async function startFfmpegPlayback(item, token, options = {}) {
     forceFullTranscode = false,
     preferFullConvert = false,
   } = options;
+
+  if (state.activeAudioCompanion) {
+    await state.activeAudioCompanion.destroy();
+    state.activeAudioCompanion = null;
+    els.video.muted = state.effectiveVolume === 0;
+  }
 
   if (state.activeStreamPlayer) {
     await state.activeStreamPlayer.destroy();
@@ -1041,6 +1118,7 @@ function renderMediaInfo() {
 
   const modeLabels = {
     native: 'Native Hardware Playback',
+    'native-audio-companion': 'Native Video + Live AAC Audio (Zero-Copy)',
     'live-stream': 'Real-Time FFmpeg Stream (MSE)',
     remux: 'FFmpeg Fast Remux',
     'audio-transcode': 'FFmpeg Audio Convert',
@@ -1093,9 +1171,20 @@ function renderMediaInfo() {
       btn.type = 'button';
       btn.className = `track-btn${stream.relativeIndex === state.selectedAudioIndex ? ' is-active' : ''}`;
       btn.innerHTML = `<span>${escapeHtml(formatTrackLabel(stream, 'Audio'))}</span><span class="mono-text">#${stream.relativeIndex + 1}</span>`;
-      btn.addEventListener('click', () => {
-        if (stream.relativeIndex === state.selectedAudioIndex && state.engineMode !== 'native') {
+      btn.addEventListener('click', async () => {
+        if (
+          stream.relativeIndex === state.selectedAudioIndex &&
+          state.engineMode !== 'native'
+        ) {
           return;
+        }
+        // Instant zero-copy audio track switching for MKVs playing natively!
+        if (
+          item.ext === 'MKV' &&
+          (state.engineMode === 'native' || state.engineMode === 'native-audio-companion')
+        ) {
+          const ok = await startMkvAudioCompanion(item, state.loadToken, stream.relativeIndex);
+          if (ok) return;
         }
         startFfmpegPlayback(item, state.loadToken, {
           probeSummary: probe,
@@ -1122,12 +1211,12 @@ function renderMediaInfo() {
     const probeBtn = document.createElement('button');
     probeBtn.type = 'button';
     probeBtn.className = 'btn-full-action';
-    probeBtn.textContent = 'Inspect Codecs & Embedded Tracks (FFprobe)';
+    probeBtn.textContent = 'Inspect Codecs & Embedded Tracks';
     probeBtn.addEventListener('click', async () => {
       probeBtn.disabled = true;
-      probeBtn.textContent = 'Loading FFprobe engine…';
+      probeBtn.textContent = 'Inspecting streams…';
       try {
-        const result = await ffmpegEngine.probe(item.file, (status) => {
+        const result = await ffmpegEngine.probeHeader(item.file, (status) => {
           probeBtn.textContent = status;
         });
         state.probeSummary = result;
@@ -1136,7 +1225,7 @@ function renderMediaInfo() {
       } catch (err) {
         showToast(`Stream inspection failed: ${err?.message || 'Unknown error'}`);
         probeBtn.disabled = false;
-        probeBtn.textContent = 'Inspect Codecs & Embedded Tracks (FFprobe)';
+        probeBtn.textContent = 'Inspect Codecs & Embedded Tracks';
       }
     });
     actionStack.appendChild(probeBtn);
@@ -1145,8 +1234,15 @@ function renderMediaInfo() {
   const transcodeBtn = document.createElement('button');
   transcodeBtn.type = 'button';
   transcodeBtn.className = 'btn-full-action';
-  transcodeBtn.textContent = 'Fix Audio / Re-encode via FFmpeg';
-  transcodeBtn.addEventListener('click', () => {
+  transcodeBtn.textContent =
+    item.ext === 'MKV' && state.engineMode === 'native'
+      ? 'Enable Live Synced Audio (Zero-Copy)'
+      : 'Fix Audio / Re-encode via FFmpeg';
+  transcodeBtn.addEventListener('click', async () => {
+    if (item.ext === 'MKV' && state.engineMode === 'native') {
+      const ok = await startMkvAudioCompanion(item, state.loadToken, state.selectedAudioIndex);
+      if (ok) return;
+    }
     startFfmpegPlayback(item, state.loadToken, {
       probeSummary: state.probeSummary,
       audioStreamIndex: state.selectedAudioIndex,
@@ -1219,9 +1315,15 @@ function applyVolumeLevel(level, persist = true) {
   const baseVolume = Math.min(1, clamped);
   const boost = clamped > 1 ? clamped : 1;
 
-  els.video.muted = clamped === 0;
-  els.video.volume = baseVolume;
-  audioBoost.setBoost(boost);
+  if (state.activeAudioCompanion) {
+    els.video.muted = true;
+    state.activeAudioCompanion.setVolume(baseVolume, clamped === 0);
+    audioBoost.setBoost(boost, state.activeAudioCompanion.audioElement);
+  } else {
+    els.video.muted = clamped === 0;
+    els.video.volume = baseVolume;
+    audioBoost.setBoost(boost, els.video);
+  }
 
   els.volumeSlider.value = String(clamped);
   const pct = Math.round(clamped * 100);
@@ -1679,6 +1781,10 @@ function bindEvents() {
     if (state.activeStreamPlayer) {
       state.activeStreamPlayer.destroy().catch(() => {});
       state.activeStreamPlayer = null;
+    }
+    if (state.activeAudioCompanion) {
+      state.activeAudioCompanion.destroy().catch(() => {});
+      state.activeAudioCompanion = null;
     }
     ffmpegEngine.cancel();
     hideEngineOverlay();

@@ -3,13 +3,14 @@ import {
   formatFileSize,
   getExtension,
   parseFfmpegLogSummary,
-  parseProbeSummary,
   planTranscodeStrategy,
 } from './formats.js';
+import { MkvClusterReader } from './mkvClusterReader.js';
 
 const MOUNT_DIR = '/work';
 const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB chunks for safe, low-peak-RAM main-thread reads
 const WORKERFS_THRESHOLD_BYTES = 350 * 1024 * 1024;
+const MAX_MEMFS_FILE_BYTES = 480 * 1024 * 1024; // Avoid 32-bit WASM heap OOM on multi-GB non-MKV files
 const KNOWN_WASM_UNCOMPRESSED_BYTES = 32_232_419; // Exact uncompressed size of @ffmpeg/core@0.12.10 wasm
 
 function isWasmTrapError(err) {
@@ -278,6 +279,12 @@ export class FFmpegEngine {
     const path = `/input_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
     const total = file.size || 0;
 
+    if (total > MAX_MEMFS_FILE_BYTES) {
+      throw new Error(
+        `This ${formatFileSize(total)} ${ext.toUpperCase()} file exceeds browser WASM memory (${formatFileSize(MAX_MEMFS_FILE_BYTES)} limit for full-file staging).`
+      );
+    }
+
     if (total <= CHUNK_SIZE) {
       const buf = new Uint8Array(await file.arrayBuffer());
       await this.#call('WRITE_FILE', { path, data: buf }, [buf.buffer]);
@@ -428,6 +435,269 @@ export class FFmpegEngine {
       (inputPath) => this.#probeAtPath(inputPath, onStatus),
       onStatus
     );
+  }
+
+  /**
+   * Converts ONLY the audio track of a small mini-MKV cluster slice (4–20 MB) to fragmented AAC MP4.
+   * Allows streaming AC-3 / DTS / E-AC-3 / TrueHD audio from 9 GB–50 GB+ MKVs using minimal RAM.
+   */
+  async transcodeMiniMkvAudio(miniMkvBytes, audioStreamIndex = 0) {
+    await this.ensureLoaded();
+    const runOnce = async () => {
+      const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const inPath = `/mkv_in_${uid}.mkv`;
+      const outPath = `/mkv_aud_${uid}.mp4`;
+      const copy = new Uint8Array(miniMkvBytes);
+
+      try {
+        await this.#call('WRITE_FILE', { path: inPath, data: copy }, [copy.buffer]);
+        const args = [
+          '-v',
+          'error',
+          '-i',
+          inPath,
+          '-map',
+          `0:a:${Math.max(0, audioStreamIndex)}?`,
+          '-vn',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ac',
+          '2',
+          '-ar',
+          '48000',
+          '-avoid_negative_ts',
+          'make_zero',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          outPath,
+        ];
+
+        const exitCode = await this.#call('EXEC', { args });
+        if (exitCode !== 0) {
+          throw new Error(`Audio slice conversion failed (code ${exitCode})`);
+        }
+        const data = await this.#call('READ_FILE', { path: outPath });
+        return data instanceof Uint8Array ? data : new Uint8Array(data);
+      } finally {
+        if (this.loaded) {
+          try {
+            await this.#call('DELETE_FILE', { path: inPath });
+          } catch {
+            // Ignore cleanup
+          }
+          try {
+            await this.#call('DELETE_FILE', { path: outPath });
+          } catch {
+            // Ignore cleanup
+          }
+        }
+      }
+    };
+
+    try {
+      return await runOnce();
+    } catch (err) {
+      if (isWasmTrapError(err)) {
+        await this.ensureLoaded();
+        return await runOnce();
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Opens a zero-copy cluster-sliced video+audio streaming session for large MKV files
+   * whose video codec Chrome cannot decode natively (never stages the full 9 GB file into MEMFS).
+   */
+  async openMkvClusterStreamSession(file, options = {}) {
+    const {
+      probeSummary: existingProbe = null,
+      audioStreamIndex = 0,
+      forceFullTranscode = false,
+      knownDuration = 0,
+      onStatus,
+      onLoadProgress,
+    } = options;
+
+    await this.ensureLoaded(onStatus, onLoadProgress);
+    const reader = await MkvClusterReader.open(file);
+    const sessionId = ++this.activeSessionId;
+
+    let probeSummary = existingProbe;
+    if (!probeSummary) {
+      try {
+        probeSummary = await this.probeHeader(file, onStatus);
+      } catch {
+        probeSummary = null;
+      }
+    }
+
+    let strategy = planTranscodeStrategy(probeSummary, {
+      forceFullTranscode,
+      audioStreamIndex,
+    });
+
+    const duration = reader.durationSec || probeSummary?.duration || knownDuration || 0;
+    const definitelyNoAudio = Boolean(probeSummary && probeSummary.audioStreams.length === 0);
+    const includeAudio = !definitelyNoAudio;
+    const sourceWidth = probeSummary?.videoStreams?.[0]?.width || 0;
+    let closed = false;
+
+    const encodeClusterAt = async (startTimeOrOffset, windowSec, isOffset = false) => {
+      if (closed || sessionId !== this.activeSessionId) {
+        throw new Error('Stream session closed');
+      }
+      if (!this.loaded) {
+        await this.ensureLoaded();
+      }
+
+      const offset = isOffset
+        ? startTimeOrOffset
+        : reader.findClusterOffsetForTime(startTimeOrOffset);
+      const win = await reader.readClusterWindow(offset, windowSec);
+      if (!win) {
+        throw new Error('Encoded segment was empty');
+      }
+
+      const runWithStrategy = async (activeStrategy) => {
+        const uid = `${sessionId}_${Math.round(win.startTimeSec * 100)}`;
+        const inPath = `/mkvc_in_${uid}.mkv`;
+        const outPath = `/mkvc_out_${uid}.mp4`;
+        const isCopyVideo = activeStrategy.mode !== 'full-transcode';
+        const targetAudioIdx =
+          activeStrategy.audioStreamIndex >= 0 ? activeStrategy.audioStreamIndex : 0;
+        const copy = new Uint8Array(win.miniMkv);
+
+        const args = ['-v', 'error', '-i', inPath, '-map', '0:v:0'];
+        if (includeAudio) {
+          args.push('-map', `0:a:${targetAudioIdx}?`);
+        }
+
+        if (isCopyVideo) {
+          args.push('-c:v', 'copy');
+          if (includeAudio) {
+            args.push(
+              ...(activeStrategy.mode === 'remux'
+                ? ['-c:a', 'copy']
+                : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'])
+            );
+          } else {
+            args.push('-an');
+          }
+        } else {
+          if (sourceWidth > 1280) {
+            args.push('-vf', 'scale=1280:-2');
+          }
+          args.push(
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'zerolatency',
+            '-profile:v',
+            'main',
+            '-crf',
+            '25',
+            '-x264-params',
+            'rc-lookahead=0:ref=1:bframes=0:subme=0:me=dia:trellis=0:aq-mode=0:weightp=0',
+            '-pix_fmt',
+            'yuv420p',
+            '-g',
+            '30',
+            '-keyint_min',
+            '30',
+            '-sc_threshold',
+            '0'
+          );
+          if (includeAudio) {
+            args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
+          } else {
+            args.push('-an');
+          }
+        }
+
+        args.push(
+          '-avoid_negative_ts',
+          'make_zero',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          outPath
+        );
+
+        try {
+          await this.#call('WRITE_FILE', { path: inPath, data: copy }, [copy.buffer]);
+          const exitCode = await this.#call('EXEC', { args });
+          if (exitCode !== 0) {
+            throw new Error(`Cluster segment encode failed (code ${exitCode})`);
+          }
+          const data = await this.#call('READ_FILE', { path: outPath });
+          if (!data || data.byteLength < 64) {
+            throw new Error('Encoded segment was empty');
+          }
+          return {
+            data: data instanceof Uint8Array ? data : new Uint8Array(data),
+            usedCopyTs: false,
+            startTimeSec: win.startTimeSec,
+            endTimeSec: win.endTimeSec,
+            nextOffset: win.hasMore ? win.nextOffset : -1,
+            hasMore: win.hasMore,
+          };
+        } finally {
+          if (this.loaded) {
+            try {
+              await this.#call('DELETE_FILE', { path: inPath });
+            } catch {
+              // Ignore
+            }
+            try {
+              await this.#call('DELETE_FILE', { path: outPath });
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      };
+
+      try {
+        return await runWithStrategy(strategy);
+      } catch (err) {
+        if (isWasmTrapError(err)) {
+          await this.ensureLoaded();
+          return await runWithStrategy(strategy);
+        }
+        if (win.startTimeSec <= 0.5 && strategy.mode !== 'full-transcode' && this.loaded) {
+          strategy = planTranscodeStrategy(probeSummary, {
+            forceFullTranscode: true,
+            audioStreamIndex,
+          });
+          return await runWithStrategy(strategy);
+        }
+        throw err;
+      }
+    };
+
+    return {
+      sessionId,
+      isClusterMode: true,
+      reader,
+      probeSummary,
+      get strategy() {
+        return strategy;
+      },
+      duration,
+      encodeSegment: (startSec, durationSec) => encodeClusterAt(startSec, durationSec, false),
+      encodeClusterAtOffset: (offset, windowSec) => encodeClusterAt(offset, windowSec, true),
+      close: async () => {
+        closed = true;
+      },
+    };
   }
 
   /**

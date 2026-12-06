@@ -1,3 +1,4 @@
+import { getExtension } from './formats.js';
 import { detectFmp4MimeType, getBufferedAhead, getBufferedRangeAt } from './mp4Probe.js';
 
 const FIRST_SEGMENT_SEC = 2;
@@ -15,8 +16,9 @@ export function isMseSupported() {
 
 /**
  * Real-time progressive fMP4 streaming controller backed by FFmpeg.wasm + MediaSource Extensions.
- * Encodes short fragmented-MP4 segments on demand so AVI, MPEG, MKV, FLV, and WMV videos start
- * playing within ~1–2 seconds with live lookahead buffering and instant random seeking.
+ * - For MKV files of ANY size (including 9 GB–50 GB+ files), uses zero-copy Matroska cluster slicing
+ *   so only ~5–20 MB is read from disk at a time.
+ * - For AVI, MPEG, FLV, WMV, TS, VOB files, stages once and streams short fragmented-MP4 chunks on demand.
  */
 export class MseStreamPlayer {
   constructor(videoEl, ffmpegEngine) {
@@ -29,13 +31,13 @@ export class MseStreamPlayer {
     this.destroyed = false;
     this.generation = 0;
     this.nextStartSec = 0;
+    this.nextClusterOffset = -1;
     this.totalDuration = 0;
     this.loopRunning = false;
     this.wakeResolve = null;
     this.onBufferUpdate = null;
     this.onStatus = null;
     this.onError = null;
-    this.useCopyTimestamps = false;
     this.boundOnTimeUpdate = () => this.#wakeLoop();
     this.boundOnSeeking = () => this.#handleSeeking();
   }
@@ -60,14 +62,38 @@ export class MseStreamPlayer {
     this.onBufferUpdate = onBufferUpdate;
     this.onError = onError;
 
-    this.session = await this.ffmpeg.openStreamSession(file, {
-      probeSummary,
-      audioStreamIndex,
-      forceFullTranscode,
-      knownDuration,
-      onStatus,
-      onLoadProgress,
-    });
+    const ext = getExtension(file.name);
+    if (ext === 'mkv') {
+      try {
+        this.session = await this.ffmpeg.openMkvClusterStreamSession(file, {
+          probeSummary,
+          audioStreamIndex,
+          forceFullTranscode,
+          knownDuration,
+          onStatus,
+          onLoadProgress,
+        });
+      } catch {
+        // Fall back to regular session for small/unusual MKVs if cluster parser fails
+        this.session = await this.ffmpeg.openStreamSession(file, {
+          probeSummary,
+          audioStreamIndex,
+          forceFullTranscode,
+          knownDuration,
+          onStatus,
+          onLoadProgress,
+        });
+      }
+    } else {
+      this.session = await this.ffmpeg.openStreamSession(file, {
+        probeSummary,
+        audioStreamIndex,
+        forceFullTranscode,
+        knownDuration,
+        onStatus,
+        onLoadProgress,
+      });
+    }
 
     if (this.destroyed) {
       await this.session.close();
@@ -75,7 +101,6 @@ export class MseStreamPlayer {
     }
 
     this.totalDuration = this.session.duration || knownDuration || 0;
-    this.useCopyTimestamps = this.session.strategy.mode !== 'full-transcode';
 
     // Encode Segment 0 first so we can inspect its exact init box codecs before creating SourceBuffer
     const initialLen =
@@ -84,7 +109,12 @@ export class MseStreamPlayer {
         : FIRST_SEGMENT_SEC;
 
     onStatus?.(`Starting live stream (${this.session.strategy.label})…`);
-    const firstChunk = await this.session.encodeSegment(0, initialLen);
+    const firstChunk = this.session.isClusterMode
+      ? await this.session.encodeClusterAtOffset(
+          this.session.reader.firstClusterOffset,
+          initialLen
+        )
+      : await this.session.encodeSegment(0, initialLen);
 
     if (this.destroyed) return null;
 
@@ -119,13 +149,17 @@ export class MseStreamPlayer {
       }
     }
 
-    await this.#appendChunk(firstChunk.data, 0, firstChunk.usedCopyTs);
+    const firstStartSec = firstChunk.startTimeSec ?? 0;
+    await this.#appendChunk(firstChunk.data, firstStartSec, firstChunk.usedCopyTs);
 
-    // Update totalDuration if container had unknown duration and ended within segment 0
-    if (this.totalDuration > 0 && initialLen >= this.totalDuration) {
+    if (this.session.isClusterMode) {
+      this.nextClusterOffset = firstChunk.hasMore ? firstChunk.nextOffset : -1;
+      if (!firstChunk.hasMore) {
+        this.#finishStream();
+      }
+    } else if (this.totalDuration > 0 && initialLen >= this.totalDuration) {
       this.#finishStream();
     } else if (this.totalDuration <= 0 && this.sourceBuffer.buffered.length > 0) {
-      // Unknown header duration (e.g. raw stream) — continue streaming until empty segment
       this.nextStartSec = this.sourceBuffer.buffered.end(0);
     } else {
       this.nextStartSec = Math.min(this.totalDuration || initialLen, initialLen);
@@ -135,8 +169,6 @@ export class MseStreamPlayer {
     this.video.addEventListener('seeking', this.boundOnSeeking);
 
     this.#emitBufferUpdate();
-
-    // Start background progressive streaming loop (non-blocking!)
     this.#runStreamLoop();
 
     return {
@@ -269,8 +301,7 @@ export class MseStreamPlayer {
     const target = this.video.currentTime || 0;
     const inBuffer = getBufferedRangeAt(this.sourceBuffer.buffered, target, 0.5);
     if (inBuffer) {
-      // Target is already buffered; make sure lookahead continues from end of this range
-      if (inBuffer.end < this.totalDuration - 0.5 && this.nextStartSec < inBuffer.end) {
+      if (!this.session?.isClusterMode && inBuffer.end < this.totalDuration - 0.5 && this.nextStartSec < inBuffer.end) {
         this.nextStartSec = Math.floor(inBuffer.end);
       }
       this.#wakeLoop();
@@ -279,7 +310,11 @@ export class MseStreamPlayer {
 
     // Jump streaming cursor directly to seek position
     this.generation += 1;
-    this.nextStartSec = Math.max(0, Math.floor(target));
+    if (this.session?.isClusterMode) {
+      this.nextClusterOffset = this.session.reader.findClusterOffsetForTime(target);
+    } else {
+      this.nextStartSec = Math.max(0, Math.floor(target));
+    }
     this.#wakeLoop();
   }
 
@@ -294,20 +329,24 @@ export class MseStreamPlayer {
           continue;
         }
 
-        // Check if we have reached the end of the file
-        if (this.totalDuration > 0 && this.nextStartSec >= this.totalDuration - 0.25) {
+        if (this.session.isClusterMode) {
+          if (this.nextClusterOffset < 0) {
+            this.#finishStream();
+            await this.#waitForWake(2500);
+            continue;
+          }
+        } else if (this.totalDuration > 0 && this.nextStartSec >= this.totalDuration - 0.25) {
           this.#finishStream();
           await this.#waitForWake(2500);
           continue;
         }
 
-        // Pause background encoding if we already have >= LOOKAHEAD_TARGET_SEC buffered ahead
         const current = this.video.currentTime || 0;
         const ahead = this.sourceBuffer
           ? getBufferedAhead(this.sourceBuffer.buffered, current)
           : 0;
 
-        if (ahead >= LOOKAHEAD_TARGET_SEC && this.nextStartSec > current) {
+        if (ahead >= LOOKAHEAD_TARGET_SEC && (this.session.isClusterMode || this.nextStartSec > current)) {
           await this.#waitForWake(1000);
           continue;
         }
@@ -317,19 +356,23 @@ export class MseStreamPlayer {
 
         const myGen = this.generation;
         const startSec = this.nextStartSec;
-        const remaining =
-          this.totalDuration > 0 ? Math.max(1, this.totalDuration - startSec) : NEXT_SEGMENT_SEC;
-        const segLen =
-          remaining <= NEXT_SEGMENT_SEC + 1.5 ? Math.ceil(remaining) + 0.5 : NEXT_SEGMENT_SEC;
+        const clusterOffset = this.nextClusterOffset;
 
         let chunk;
         try {
-          chunk = await this.session.encodeSegment(startSec, segLen);
+          if (this.session.isClusterMode) {
+            chunk = await this.session.encodeClusterAtOffset(clusterOffset, NEXT_SEGMENT_SEC);
+          } else {
+            const remaining =
+              this.totalDuration > 0 ? Math.max(1, this.totalDuration - startSec) : NEXT_SEGMENT_SEC;
+            const segLen =
+              remaining <= NEXT_SEGMENT_SEC + 1.5 ? Math.ceil(remaining) + 0.5 : NEXT_SEGMENT_SEC;
+            chunk = await this.session.encodeSegment(startSec, segLen);
+          }
         } catch (err) {
           if (this.destroyed) break;
           if (myGen !== this.generation) continue;
-          // If seeking past EOF produced an empty segment, mark stream complete
-          if (startSec > 0 && String(err?.message || '').includes('empty')) {
+          if (String(err?.message || '').includes('empty')) {
             this.#finishStream();
             break;
           }
@@ -345,11 +388,11 @@ export class MseStreamPlayer {
           break;
         }
 
+        const appendOffset = this.session.isClusterMode ? chunk.startTimeSec : startSec;
         try {
-          await this.#appendChunk(chunk.data, startSec, chunk.usedCopyTs);
+          await this.#appendChunk(chunk.data, appendOffset, chunk.usedCopyTs);
         } catch (appendErr) {
           if (this.destroyed) break;
-          // Handle QuotaExceededError by evicting aggressively and retrying once
           if (appendErr?.name === 'QuotaExceededError') {
             await this.#evictOldBuffer();
             continue;
@@ -359,14 +402,18 @@ export class MseStreamPlayer {
         }
 
         if (myGen === this.generation) {
-          // Advance cursor based on encoded segment duration
-          const bufferedRange = getBufferedRangeAt(this.sourceBuffer.buffered, startSec + 0.5, 1.5);
-          if (this.totalDuration <= 0 && bufferedRange && bufferedRange.end <= startSec + 0.2) {
-            this.#finishStream();
-            break;
+          if (this.session.isClusterMode) {
+            this.nextClusterOffset = chunk.hasMore ? chunk.nextOffset : -1;
+            this.#emitBufferUpdate(!chunk.hasMore);
+          } else {
+            const bufferedRange = getBufferedRangeAt(this.sourceBuffer.buffered, startSec + 0.5, 1.5);
+            if (this.totalDuration <= 0 && bufferedRange && bufferedRange.end <= startSec + 0.2) {
+              this.#finishStream();
+              break;
+            }
+            this.nextStartSec = startSec + NEXT_SEGMENT_SEC;
+            this.#emitBufferUpdate(false);
           }
-          this.nextStartSec = startSec + NEXT_SEGMENT_SEC;
-          this.#emitBufferUpdate(false);
         }
       }
     } finally {
