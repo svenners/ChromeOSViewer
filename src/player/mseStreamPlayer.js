@@ -10,8 +10,10 @@ import {
 const FIRST_SEGMENT_SEC = 2;
 const COPY_SEGMENT_SEC = 14;
 const TRANSCODE_SEGMENT_SEC = 6;
+const PARALLEL_TRANSCODE_WINDOW_SEC = 2;
 const COPY_LOOKAHEAD_SEC = 45;
 const TRANSCODE_LOOKAHEAD_SEC = 24;
+const PARALLEL_LOOKAHEAD_SEC = 32;
 const EVICT_BEHIND_SEC = 75;
 
 export function isMseSupported() {
@@ -26,6 +28,8 @@ export function isMseSupported() {
  * Real-time progressive fMP4 streaming controller backed by FFmpeg.wasm + MediaSource Extensions.
  * - For MKV files of ANY size (including 9 GB–50 GB+ 4K HDR10/HEVC files), uses zero-copy
  *   Cue-aligned Matroska cluster slicing + hardware HEVC stream-copy when supported by ChromeOS.
+ * - When a Chromebook lacks hardware HEVC decoding and falls back to software H.264 transcoding,
+ *   automatically engages a parallel multi-worker GOP pool (2–4 FFmpeg Web Workers across CPU cores).
  * - Appends init segment (`ftyp+moov`) once and pure `moof+mdat` fragments thereafter so Chrome's
  *   hardware decoder never flushes or re-initializes between chunks.
  */
@@ -33,6 +37,8 @@ export class MseStreamPlayer {
   constructor(videoEl, ffmpegEngine) {
     this.video = videoEl;
     this.ffmpeg = ffmpegEngine;
+    this.auxEngines = [];
+    this.activeWorkerCount = 1;
     this.mediaSource = null;
     this.objectUrl = null;
     this.sourceBuffer = null;
@@ -217,6 +223,31 @@ export class MseStreamPlayer {
       }
     }, 250);
 
+    // When software-transcoding a cluster-sliced MKV (e.g. Chromebook without hardware HEVC),
+    // engage a parallel multi-worker GOP pool so consecutive Cue-aligned GOPs encode simultaneously
+    // across CPU cores without requiring SharedArrayBuffer/COOP/COEP.
+    const useParallelPool =
+      this.session.isClusterMode &&
+      this.session.strategy.mode === 'full-transcode' &&
+      this.nextClusterOffset >= 0 &&
+      typeof this.session.encodeWindowOnEngine === 'function' &&
+      typeof this.session.spawnAuxiliaryEngine === 'function';
+
+    if (useParallelPool) {
+      const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+      const poolSize = cores >= 6 ? 4 : cores >= 4 ? 3 : 2;
+      this.activeWorkerCount = poolSize;
+      for (let i = 1; i < poolSize; i += 1) {
+        const aux = this.session.spawnAuxiliaryEngine();
+        this.auxEngines.push(aux);
+        aux.ensureLoaded().catch(() => {
+          // Non-fatal; will retry on demand or fall back to primary worker
+        });
+      }
+    } else {
+      this.activeWorkerCount = 1;
+    }
+
     this.#emitBufferUpdate(false, false);
     this.#runStreamLoop();
 
@@ -225,6 +256,7 @@ export class MseStreamPlayer {
       strategy: this.session.strategy,
       probeSummary: this.session.probeSummary,
       mimeType,
+      workerCount: this.activeWorkerCount,
     };
   }
 
@@ -381,11 +413,241 @@ export class MseStreamPlayer {
     this.#wakeLoop();
   }
 
+  async #appendClusterChunk(chunk, expectedGen) {
+    let appendOffset = chunk.startTimeSec;
+
+    // Stitch consecutive segments seamlessly with zero micro-gap!
+    if (!this.justSought && !chunk.usedCopyTs && this.lastAppendedEndSec > 0) {
+      const delta = appendOffset - this.lastAppendedEndSec;
+      if (delta > 0 && delta <= 0.5) {
+        appendOffset = this.lastAppendedEndSec;
+      }
+    }
+
+    // Strip duplicate ftyp/moov init boxes so Chrome's hardware decoder NEVER flushes/re-inits!
+    const mediaFragment = extractMp4MediaFragments(chunk.data);
+
+    try {
+      await this.#appendChunk(mediaFragment, appendOffset, chunk.usedCopyTs);
+    } catch (appendErr) {
+      if (this.destroyed) return false;
+      if (appendErr?.name === 'QuotaExceededError') {
+        await this.#evictOldBuffer();
+        if (this.destroyed || expectedGen !== this.generation) return true;
+        await this.#appendChunk(mediaFragment, appendOffset, chunk.usedCopyTs);
+      } else {
+        this.onError?.(appendErr);
+        return false;
+      }
+    }
+
+    if (expectedGen === this.generation && !this.destroyed && this.sourceBuffer) {
+      this.justSought = false;
+      const range = getBufferedRangeAt(this.sourceBuffer.buffered, appendOffset + 0.25, 0.8);
+      if (range) {
+        this.lastAppendedEndSec = range.end;
+      }
+      this.nextClusterOffset = chunk.hasMore ? chunk.nextOffset : -1;
+      this.#emitBufferUpdate(!chunk.hasMore, false);
+      this.#maybeJumpMicroGap();
+    }
+
+    return true;
+  }
+
+  /**
+   * Ordered parallel multi-worker GOP pipeline for software-transcoded MKV streams.
+   * Dispatches consecutive Cue-aligned GOP windows to 2–4 FFmpeg Web Workers concurrently
+   * and appends finished fMP4 fragments in strict playback order.
+   */
+  async #runParallelClusterLoop() {
+    const workers = [this.ffmpeg, ...this.auxEngines];
+    const workerJobToken = new Map();
+    let nextJobToken = 1;
+    let queue = [];
+    let loopGen = this.generation;
+    let dispatchOffset = this.nextClusterOffset;
+    let eofDispatched = dispatchOffset < 0;
+
+    const findIdleWorker = () => workers.find((w) => !workerJobToken.has(w)) || null;
+    const calcQueuedSec = () => queue.reduce((sum, item) => sum + item.windowDurationSec, 0);
+
+    const resetForGeneration = () => {
+      loopGen = this.generation;
+      queue = [];
+      dispatchOffset = this.nextClusterOffset;
+      eofDispatched = dispatchOffset < 0;
+      // Immediately cancel stale auxiliary encodes on seek so new target begins without waiting
+      for (const aux of this.auxEngines) {
+        if (workerJobToken.has(aux)) {
+          aux.cancel();
+          workerJobToken.delete(aux);
+        }
+      }
+    };
+
+    while (!this.destroyed && this.session) {
+      if (this.generation !== loopGen) {
+        resetForGeneration();
+      }
+
+      if (this.mediaSource?.readyState === 'ended') {
+        await this.#waitForWake(2500);
+        continue;
+      }
+
+      if (eofDispatched && queue.length === 0) {
+        this.#finishStream();
+        await this.#waitForWake(2500);
+        continue;
+      }
+
+      const current = this.video.currentTime || 0;
+      const bufferedAhead = this.sourceBuffer
+        ? getBufferedAhead(this.sourceBuffer.buffered, current)
+        : 0;
+
+      // 1. Dispatch consecutive Cue-aligned GOP windows to every idle worker up to lookahead target
+      while (
+        !this.destroyed &&
+        this.generation === loopGen &&
+        !eofDispatched &&
+        dispatchOffset >= 0 &&
+        queue.length < workers.length * 2 &&
+        (this.justSought || bufferedAhead + calcQueuedSec() < PARALLEL_LOOKAHEAD_SEC)
+      ) {
+        const worker = findIdleWorker();
+        if (!worker) break;
+
+        let win;
+        try {
+          win = await this.session.reader.readClusterWindow(
+            dispatchOffset,
+            PARALLEL_TRANSCODE_WINDOW_SEC
+          );
+        } catch {
+          if (this.destroyed || this.generation !== loopGen) break;
+          eofDispatched = true;
+          break;
+        }
+
+        if (this.destroyed || this.generation !== loopGen) break;
+
+        if (!win) {
+          eofDispatched = true;
+          break;
+        }
+
+        dispatchOffset = win.hasMore ? win.nextOffset : -1;
+        if (!win.hasMore) {
+          eofDispatched = true;
+        }
+
+        const myJobToken = nextJobToken++;
+        const myGen = loopGen;
+        const winDur = Math.max(1, (win.endTimeSec || 0) - (win.startTimeSec || 0));
+        workerJobToken.set(worker, myJobToken);
+
+        const jobPromise = this.session
+          .encodeWindowOnEngine(worker, win)
+          .then((chunk) => ({ ok: true, chunk }))
+          .catch((err) => ({ ok: false, err }))
+          .finally(() => {
+            if (workerJobToken.get(worker) === myJobToken) {
+              workerJobToken.delete(worker);
+            }
+            this.#wakeLoop();
+          });
+
+        queue.push({
+          token: myJobToken,
+          worker,
+          promise: jobPromise,
+          gen: myGen,
+          windowDurationSec: winDur,
+          win,
+        });
+      }
+
+      if (this.destroyed) break;
+      if (this.generation !== loopGen) continue;
+
+      if (queue.length === 0) {
+        if (eofDispatched) {
+          this.#finishStream();
+          await this.#waitForWake(2500);
+        } else if (!this.justSought && bufferedAhead >= PARALLEL_LOOKAHEAD_SEC) {
+          await this.#waitForWake(1000);
+        } else {
+          await this.#waitForWake(200);
+        }
+        continue;
+      }
+
+      // 2. Wait for the head of the ordered queue, waking early if a seek occurs or another worker frees up
+      const head = queue[0];
+      const outcome = await Promise.race([
+        head.promise.then((res) => ({ kind: 'job', res })),
+        this.#waitForWake(60_000).then(() => ({ kind: 'wake' })),
+      ]);
+
+      if (this.destroyed) break;
+      if (this.generation !== loopGen) continue;
+      if (outcome.kind === 'wake') continue;
+
+      queue.shift();
+      const { ok, chunk, err } = outcome.res;
+
+      if (!ok) {
+        if (this.destroyed || this.generation !== loopGen) continue;
+        const msg = String(err?.message || '');
+        if (msg.includes('empty')) {
+          eofDispatched = true;
+          continue;
+        }
+        // If an auxiliary worker failed (e.g. transient memory pressure), retry once on primary worker
+        if (head.worker !== this.ffmpeg && head.win) {
+          try {
+            const retryChunk = await this.session.encodeWindowOnEngine(this.ffmpeg, head.win);
+            if (this.destroyed || this.generation !== loopGen) continue;
+            await this.#evictOldBuffer();
+            if (this.destroyed || this.generation !== loopGen) continue;
+            const okAppend = await this.#appendClusterChunk(retryChunk, loopGen);
+            if (!okAppend) break;
+            continue;
+          } catch (retryErr) {
+            if (this.destroyed || this.generation !== loopGen) continue;
+            this.onError?.(retryErr);
+            break;
+          }
+        }
+        this.onError?.(err);
+        break;
+      }
+
+      if (!chunk?.data || chunk.data.byteLength < 64) {
+        eofDispatched = true;
+        continue;
+      }
+
+      await this.#evictOldBuffer();
+      if (this.destroyed || this.generation !== loopGen) continue;
+
+      const appended = await this.#appendClusterChunk(chunk, loopGen);
+      if (!appended) break;
+    }
+  }
+
   async #runStreamLoop() {
     if (this.loopRunning) return;
     this.loopRunning = true;
 
     try {
+      if (this.auxEngines.length > 0 && this.session?.isClusterMode) {
+        await this.#runParallelClusterLoop();
+        return;
+      }
+
       while (!this.destroyed && this.session) {
         if (this.mediaSource?.readyState === 'ended') {
           await this.#waitForWake(2500);
@@ -512,6 +774,16 @@ export class MseStreamPlayer {
     this.destroyed = true;
     this.generation += 1;
     this.#wakeLoop();
+
+    for (const aux of this.auxEngines) {
+      try {
+        aux.cancel();
+      } catch {
+        // Ignore cleanup
+      }
+    }
+    this.auxEngines = [];
+    this.activeWorkerCount = 1;
 
     if (this.stallTimer) {
       clearInterval(this.stallTimer);

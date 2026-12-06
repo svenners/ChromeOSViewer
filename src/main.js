@@ -23,6 +23,7 @@ import {
 } from './player/storage.js';
 import { FFmpegEngine } from './player/ffmpegEngine.js';
 import { isMseSupported, MseStreamPlayer } from './player/mseStreamPlayer.js';
+import { browserSupportsHevcMse } from './player/mp4Probe.js';
 import { MkvAudioCompanion } from './player/mkvAudioCompanion.js';
 import { AudioBoostController } from './player/audioBoost.js';
 import {
@@ -142,6 +143,8 @@ const state = {
   activeAudioCompanion: null,
   convertedBlob: null,
   engineMode: 'idle', // 'idle' | 'native' | 'native-audio-companion' | 'live-stream' | 'remux' | 'audio-transcode' | 'full-transcode'
+  streamStrategyLabel: null,
+  streamWorkerCount: 1,
   probeSummary: null,
   selectedAudioIndex: 0,
   subtitles: [], // [{ id, label, source: 'external'|'embedded', vttText?, streamIndex?, url? }]
@@ -447,6 +450,8 @@ function resetToEmptyState() {
   state.currentIndex = -1;
   state.probeSummary = null;
   state.engineMode = 'idle';
+  state.streamStrategyLabel = null;
+  state.streamWorkerCount = 1;
   state.abLoop = { a: null, b: null };
   els.app.classList.add('is-empty');
   els.emptyState.hidden = false;
@@ -524,6 +529,8 @@ async function loadPlaylistItem(index) {
 
   state.currentIndex = index;
   state.probeSummary = null;
+  state.streamStrategyLabel = null;
+  state.streamWorkerCount = 1;
   state.selectedAudioIndex = 0;
   state.abLoop = { a: null, b: null };
   updateAbLoopUI();
@@ -786,6 +793,8 @@ async function startFfmpegPlayback(item, token, options = {}) {
       }
 
       state.engineMode = 'live-stream';
+      state.streamStrategyLabel = result.strategy?.label || null;
+      state.streamWorkerCount = result.workerCount || 1;
       state.selectedAudioIndex = audioStreamIndex;
       if (result.probeSummary) {
         state.probeSummary = result.probeSummary;
@@ -800,7 +809,9 @@ async function startFfmpegPlayback(item, token, options = {}) {
       await tryPlayVideo();
       renderMediaInfo();
       updateMediaSession(item);
-      showToast(`Live streaming via ${result.strategy.label}`);
+      const workerTag =
+        result.workerCount > 1 ? ` (${result.workerCount}× parallel workers)` : '';
+      showToast(`Live streaming via ${result.strategy.label}${workerTag}`);
       return;
     } catch (mseErr) {
       await streamPlayer.destroy();
@@ -1141,6 +1152,14 @@ function renderMediaInfo() {
     : probe?.duration || 0;
   const durationLabel = rawDuration > 0 ? formatTime(rawDuration) : 'Calculating…';
 
+  const isHevcSource = vStream && (vStream.codec === 'hevc' || vStream.codec === 'h265');
+  const hwHevcSupported = isHevcSource ? browserSupportsHevcMse() : false;
+  const pipelineLabel = state.streamStrategyLabel
+    ? state.streamWorkerCount > 1
+      ? `${state.streamStrategyLabel} (${state.streamWorkerCount}× Workers)`
+      : state.streamStrategyLabel
+    : null;
+
   els.infoDrawerBody.innerHTML = '';
 
   const overview = document.createElement('section');
@@ -1154,6 +1173,8 @@ function renderMediaInfo() {
       <div class="info-kv"><span>Duration</span><span class="mono-text">${durationLabel}</span></div>
       ${vStream ? `<div class="info-kv"><span>Video Codec</span><span class="mono-text">${escapeHtml(vStream.codec.toUpperCase())}${vStream.fps ? ` · ${vStream.fps} fps` : ''}</span></div>` : ''}
       ${aStream ? `<div class="info-kv"><span>Audio Codec</span><span class="mono-text">${escapeHtml(formatTrackLabel(aStream, 'Audio'))}</span></div>` : ''}
+      ${pipelineLabel ? `<div class="info-kv"><span>Engine Pipeline</span><span class="mono-text">${escapeHtml(pipelineLabel)}</span></div>` : ''}
+      ${isHevcSource ? `<div class="info-kv"><span>Hardware HEVC</span><span class="mono-text">${hwHevcSupported ? 'Supported' : 'Unavailable (Software)'}</span></div>` : ''}
     </div>
   `;
   els.infoDrawerBody.appendChild(overview);

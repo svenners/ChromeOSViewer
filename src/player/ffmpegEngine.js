@@ -78,6 +78,55 @@ async function fetchBinaryWithProgress(url, onProgress, fallbackUncompressedSize
   return merged;
 }
 
+let sharedAssetsPromise = null;
+let sharedAssetsEvictTimer = null;
+
+async function fetchSharedEngineAssets(onStatus, onLoadProgress) {
+  if (!sharedAssetsPromise) {
+    sharedAssetsPromise = (async () => {
+      onStatus?.('Loading offline media engine…');
+      const baseHref = window.location.href;
+      const coreURL = new URL('./ffmpeg/ffmpeg-core.js', baseHref).href;
+      const wasmURL = new URL('./ffmpeg/ffmpeg-core.wasm', baseHref).href;
+
+      const [coreRes, wasmBytes] = await Promise.all([
+        fetch(coreURL, { credentials: 'same-origin' }),
+        fetchBinaryWithProgress(
+          wasmURL,
+          (loaded, total) => {
+            if (total > 0) {
+              const ratio = Math.min(1, loaded / total);
+              const detail = `Engine ${formatFileSize(loaded)} / ${formatFileSize(total)}`;
+              onStatus?.(`Loading offline media engine (${Math.round(ratio * 100)}%)…`);
+              onLoadProgress?.({ percent: Math.max(2, Math.round(ratio * 40)), detail });
+            }
+          },
+          KNOWN_WASM_UNCOMPRESSED_BYTES
+        ),
+      ]);
+
+      if (!coreRes.ok) {
+        throw new Error(`Failed to fetch FFmpeg core script (HTTP ${coreRes.status})`);
+      }
+
+      const coreJs = await coreRes.text();
+      return { coreJs, wasmBytes };
+    })().catch((err) => {
+      sharedAssetsPromise = null;
+      throw err;
+    });
+  }
+
+  const assets = await sharedAssetsPromise;
+  if (typeof window !== 'undefined') {
+    clearTimeout(sharedAssetsEvictTimer);
+    sharedAssetsEvictTimer = window.setTimeout(() => {
+      sharedAssetsPromise = null;
+    }, 60_000);
+  }
+  return assets;
+}
+
 export class FFmpegEngine {
   constructor() {
     this.worker = null;
@@ -197,32 +246,8 @@ export class FFmpegEngine {
     this.loadingPromise = (async () => {
       let coreBlobURL = null;
       try {
-        onStatus?.('Loading offline media engine…');
-        const baseHref = window.location.href;
-        const coreURL = new URL('./ffmpeg/ffmpeg-core.js', baseHref).href;
-        const wasmURL = new URL('./ffmpeg/ffmpeg-core.wasm', baseHref).href;
-
-        const [coreRes, wasmBinary] = await Promise.all([
-          fetch(coreURL, { credentials: 'same-origin' }),
-          fetchBinaryWithProgress(
-            wasmURL,
-            (loaded, total) => {
-              if (total > 0) {
-                const ratio = Math.min(1, loaded / total);
-                const detail = `Engine ${formatFileSize(loaded)} / ${formatFileSize(total)}`;
-                onStatus?.(`Loading offline media engine (${Math.round(ratio * 100)}%)…`);
-                onLoadProgress?.({ percent: Math.max(2, Math.round(ratio * 40)), detail });
-              }
-            },
-            KNOWN_WASM_UNCOMPRESSED_BYTES
-          ),
-        ]);
-
-        if (!coreRes.ok) {
-          throw new Error(`Failed to fetch FFmpeg core script (HTTP ${coreRes.status})`);
-        }
-
-        const coreJs = await coreRes.text();
+        const { coreJs, wasmBytes } = await fetchSharedEngineAssets(onStatus, onLoadProgress);
+        const wasmBinary = new Uint8Array(wasmBytes);
         coreBlobURL = URL.createObjectURL(new Blob([coreJs], { type: 'text/javascript' }));
 
         onStatus?.('Initializing WebAssembly codecs…');
@@ -511,8 +536,145 @@ export class FFmpegEngine {
   }
 
   /**
-   * Opens a zero-copy cluster-sliced video+audio streaming session for large MKV files
-   * whose video codec Chrome cannot decode natively (never stages the full 9 GB file into MEMFS).
+   * Encodes a pre-sliced standalone mini-MKV window (`win`) into a fragmented MP4 chunk.
+   * Stateless per call so multiple FFmpegEngine instances can encode consecutive Cue-aligned
+   * GOP windows in parallel across Chromebook CPU cores.
+   */
+  async encodeMiniMkvWindow(win, options = {}) {
+    const {
+      strategy,
+      includeAudio = true,
+      sourceWidth = 0,
+      sourceVideoCodec = '',
+    } = options;
+
+    await this.ensureLoaded();
+
+    const runWithStrategy = async (activeStrategy) => {
+      const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const inPath = `/mkvc_in_${uid}.mkv`;
+      const outPath = `/mkvc_out_${uid}.mp4`;
+      const isCopyVideo = activeStrategy.mode !== 'full-transcode';
+      const targetAudioIdx =
+        activeStrategy.audioStreamIndex >= 0 ? activeStrategy.audioStreamIndex : 0;
+      const copy = new Uint8Array(win.miniMkv);
+
+      const args = ['-v', 'error'];
+
+      // When software-decoding 4K HEVC/high-res video in WASM, enable fast decode flags (~25% faster)
+      if (!isCopyVideo && (sourceWidth > 1920 || sourceVideoCodec === 'hevc' || sourceVideoCodec === 'h265')) {
+        args.push('-flags2', 'fast', '-skip_loop_filter', 'all');
+      }
+
+      args.push('-i', inPath, '-map', '0:v:0');
+      if (includeAudio) {
+        args.push('-map', `0:a:${targetAudioIdx}?`);
+      }
+
+      if (isCopyVideo) {
+        args.push(...activeStrategy.videoArgs);
+        if (includeAudio) {
+          args.push(
+            ...(activeStrategy.mode === 'remux'
+              ? ['-c:a', 'copy']
+              : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'])
+          );
+        } else {
+          args.push('-an');
+        }
+      } else {
+        if (sourceWidth > 1920) {
+          args.push('-vf', 'scale=854:-2:flags=fast_bilinear');
+        } else if (sourceWidth > 1280) {
+          args.push('-vf', 'scale=1280:-2:flags=fast_bilinear');
+        }
+        args.push(
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-tune',
+          'zerolatency',
+          '-profile:v',
+          'baseline',
+          '-crf',
+          '27',
+          '-x264-params',
+          'rc-lookahead=0:ref=1:bframes=0:subme=0:me=dia:trellis=0:aq-mode=0:weightp=0',
+          '-pix_fmt',
+          'yuv420p',
+          '-g',
+          '30',
+          '-keyint_min',
+          '30',
+          '-sc_threshold',
+          '0'
+        );
+        if (includeAudio) {
+          args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
+        } else {
+          args.push('-an');
+        }
+      }
+
+      args.push(
+        '-avoid_negative_ts',
+        'make_zero',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        '-f',
+        'mp4',
+        outPath
+      );
+
+      try {
+        await this.#call('WRITE_FILE', { path: inPath, data: copy }, [copy.buffer]);
+        const exitCode = await this.#call('EXEC', { args });
+        if (exitCode !== 0) {
+          throw new Error(`Cluster segment encode failed (code ${exitCode})`);
+        }
+        const data = await this.#call('READ_FILE', { path: outPath });
+        if (!data || data.byteLength < 64) {
+          throw new Error('Encoded segment was empty');
+        }
+        return {
+          data: data instanceof Uint8Array ? data : new Uint8Array(data),
+          usedCopyTs: false,
+          startTimeSec: win.startTimeSec,
+          endTimeSec: win.endTimeSec,
+          nextOffset: win.hasMore ? win.nextOffset : -1,
+          hasMore: win.hasMore,
+        };
+      } finally {
+        if (this.loaded) {
+          try {
+            await this.#call('DELETE_FILE', { path: inPath });
+          } catch {
+            // Ignore
+          }
+          try {
+            await this.#call('DELETE_FILE', { path: outPath });
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    };
+
+    try {
+      return await runWithStrategy(strategy);
+    } catch (err) {
+      if (isWasmTrapError(err)) {
+        await this.ensureLoaded();
+        return await runWithStrategy(strategy);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Opens a zero-copy cluster-sliced video+audio streaming session for large MKV files.
+   * Supports parallel multi-worker GOP transcoding when software transcoding is required.
    */
   async openMkvClusterStreamSession(file, options = {}) {
     const {
@@ -547,16 +709,38 @@ export class FFmpegEngine {
     const definitelyNoAudio = Boolean(probeSummary && probeSummary.audioStreams.length === 0);
     const includeAudio = !definitelyNoAudio;
     const sourceWidth = probeSummary?.videoStreams?.[0]?.width || 0;
+    const sourceVideoCodec = probeSummary?.videoStreams?.[0]?.codec || '';
     let closed = false;
 
-    const encodeClusterAt = async (startTimeOrOffset, windowSec, isOffset = false) => {
+    const encodeWindowOnEngine = async (engineInstance, win) => {
       if (closed || sessionId !== this.activeSessionId) {
         throw new Error('Stream session closed');
       }
-      if (!this.loaded) {
-        await this.ensureLoaded();
+      try {
+        return await engineInstance.encodeMiniMkvWindow(win, {
+          strategy,
+          includeAudio,
+          sourceWidth,
+          sourceVideoCodec,
+        });
+      } catch (err) {
+        if (win.startTimeSec <= 0.5 && strategy.mode !== 'full-transcode') {
+          strategy = planTranscodeStrategy(probeSummary, {
+            forceFullTranscode: true,
+            audioStreamIndex,
+          });
+          return await engineInstance.encodeMiniMkvWindow(win, {
+            strategy,
+            includeAudio,
+            sourceWidth,
+            sourceVideoCodec,
+          });
+        }
+        throw err;
       }
+    };
 
+    const encodeClusterAt = async (startTimeOrOffset, windowSec, isOffset = false) => {
       const offset = isOffset
         ? startTimeOrOffset
         : reader.findClusterOffsetForTime(startTimeOrOffset);
@@ -564,127 +748,7 @@ export class FFmpegEngine {
       if (!win) {
         throw new Error('Encoded segment was empty');
       }
-
-      const runWithStrategy = async (activeStrategy) => {
-        const uid = `${sessionId}_${Math.round(win.startTimeSec * 100)}`;
-        const inPath = `/mkvc_in_${uid}.mkv`;
-        const outPath = `/mkvc_out_${uid}.mp4`;
-        const isCopyVideo = activeStrategy.mode !== 'full-transcode';
-        const targetAudioIdx =
-          activeStrategy.audioStreamIndex >= 0 ? activeStrategy.audioStreamIndex : 0;
-        const copy = new Uint8Array(win.miniMkv);
-
-        const args = ['-v', 'error', '-i', inPath, '-map', '0:v:0'];
-        if (includeAudio) {
-          args.push('-map', `0:a:${targetAudioIdx}?`);
-        }
-
-        if (isCopyVideo) {
-          args.push(...activeStrategy.videoArgs);
-          if (includeAudio) {
-            args.push(
-              ...(activeStrategy.mode === 'remux'
-                ? ['-c:a', 'copy']
-                : ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'])
-            );
-          } else {
-            args.push('-an');
-          }
-        } else {
-          if (sourceWidth > 1920) {
-            args.push('-vf', 'scale=960:-2');
-          } else if (sourceWidth > 1280) {
-            args.push('-vf', 'scale=1280:-2');
-          }
-          args.push(
-            '-c:v',
-            'libx264',
-            '-preset',
-            'ultrafast',
-            '-tune',
-            'zerolatency',
-            '-profile:v',
-            'main',
-            '-crf',
-            '26',
-            '-x264-params',
-            'rc-lookahead=0:ref=1:bframes=0:subme=0:me=dia:trellis=0:aq-mode=0:weightp=0',
-            '-pix_fmt',
-            'yuv420p',
-            '-g',
-            '30',
-            '-keyint_min',
-            '30',
-            '-sc_threshold',
-            '0'
-          );
-          if (includeAudio) {
-            args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
-          } else {
-            args.push('-an');
-          }
-        }
-
-        args.push(
-          '-avoid_negative_ts',
-          'make_zero',
-          '-movflags',
-          'frag_keyframe+empty_moov+default_base_moof',
-          '-f',
-          'mp4',
-          outPath
-        );
-
-        try {
-          await this.#call('WRITE_FILE', { path: inPath, data: copy }, [copy.buffer]);
-          const exitCode = await this.#call('EXEC', { args });
-          if (exitCode !== 0) {
-            throw new Error(`Cluster segment encode failed (code ${exitCode})`);
-          }
-          const data = await this.#call('READ_FILE', { path: outPath });
-          if (!data || data.byteLength < 64) {
-            throw new Error('Encoded segment was empty');
-          }
-          return {
-            data: data instanceof Uint8Array ? data : new Uint8Array(data),
-            usedCopyTs: false,
-            startTimeSec: win.startTimeSec,
-            endTimeSec: win.endTimeSec,
-            nextOffset: win.hasMore ? win.nextOffset : -1,
-            hasMore: win.hasMore,
-          };
-        } finally {
-          if (this.loaded) {
-            try {
-              await this.#call('DELETE_FILE', { path: inPath });
-            } catch {
-              // Ignore
-            }
-            try {
-              await this.#call('DELETE_FILE', { path: outPath });
-            } catch {
-              // Ignore
-            }
-          }
-        }
-      };
-
-      try {
-        return await runWithStrategy(strategy);
-      } catch (err) {
-        if (isWasmTrapError(err)) {
-          await this.ensureLoaded();
-          return await runWithStrategy(strategy);
-        }
-        if (win.startTimeSec <= 0.5 && strategy.mode !== 'full-transcode' && this.loaded) {
-          strategy = planTranscodeStrategy(probeSummary, {
-            forceFullTranscode: true,
-            audioStreamIndex,
-          });
-          return await runWithStrategy(strategy);
-        }
-        throw err;
-      }
+      return encodeWindowOnEngine(this, win);
     };
 
     return {
@@ -704,6 +768,8 @@ export class FFmpegEngine {
       duration,
       encodeSegment: (startSec, durationSec) => encodeClusterAt(startSec, durationSec, false),
       encodeClusterAtOffset: (offset, windowSec) => encodeClusterAt(offset, windowSec, true),
+      encodeWindowOnEngine,
+      spawnAuxiliaryEngine: () => new FFmpegEngine(),
       close: async () => {
         closed = true;
       },

@@ -47,9 +47,11 @@ export function browserSupportsHevcMse() {
     return false;
   }
   return (
+    window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
     window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') ||
     window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L150.B0"') ||
     window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.H150.B0"') ||
+    window.MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"') ||
     window.MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"')
   );
 }
