@@ -49,6 +49,7 @@ export function browserSupportsHevcMse() {
   return (
     window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') ||
     window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L150.B0"') ||
+    window.MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.H150.B0"') ||
     window.MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"')
   );
 }
@@ -147,8 +148,11 @@ export function resolveSupportedMseMime(bytes) {
     const hasAudio = exact.includes('mp4a.40.2');
     const audioSuffix = hasAudio ? ', mp4a.40.2' : '';
     const fallbacks = [
+      `video/mp4; codecs="hvc1.2.4.H150.B0${audioSuffix}"`,
       `video/mp4; codecs="hvc1.2.4.L150.B0${audioSuffix}"`,
+      `video/mp4; codecs="hvc1.2.4.L153.B0${audioSuffix}"`,
       `video/mp4; codecs="hvc1.1.6.L120.90${audioSuffix}"`,
+      `video/mp4; codecs="hev1.2.4.H150.B0${audioSuffix}"`,
       `video/mp4; codecs="hev1.2.4.L150.B0${audioSuffix}"`,
       `video/mp4; codecs="hev1.1.6.L120.90${audioSuffix}"`,
     ];

@@ -445,10 +445,93 @@ export class MkvClusterReader {
   }
 
   /**
-   * Reads 1 or more consecutive clusters starting at `startOffset` up to `targetWindowSec`
-   * (capped at `MAX_CLUSTER_SLICE_BYTES`) and prepends `miniHeader` to form a standalone mini-MKV.
+   * Finds the cue index matching `offset` (or the nearest cue at or before `offset`).
+   */
+  #findCueIndexAtOffset(offset) {
+    if (this.cues.length === 0) return -1;
+    let lo = 0;
+    let hi = this.cues.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.cues[mid].offset <= offset) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Reads a keyframe-aligned (Cue-aligned) window of complete GOPs starting at `startOffset`.
+   * Aligning strictly to Matroska Cues guarantees every slice starts on an IDR video keyframe
+   * and never splits a GOP mid-cluster (preventing 3-second playback stalls in MSE).
    */
   async readClusterWindow(startOffset, targetWindowSec = TARGET_CLUSTER_WINDOW_SEC) {
+    // Prefer Cue-aligned slicing whenever a Cues index is present (99%+ of MKV files)
+    if (this.cues.length >= 2) {
+      const startIdx = this.#findCueIndexAtOffset(startOffset);
+      if (startIdx >= 0 && startIdx < this.cues.length) {
+        const startCue = this.cues[startIdx];
+        const actualStart = startCue.offset;
+        let endIdx = startIdx + 1;
+
+        if (endIdx < this.cues.length) {
+          // Accumulate complete Cue-aligned GOPs up to targetWindowSec (capped at MAX_CLUSTER_SLICE_BYTES)
+          while (
+            endIdx + 1 < this.cues.length &&
+            this.cues[endIdx].timeSec - startCue.timeSec < targetWindowSec &&
+            this.cues[endIdx + 1].offset - actualStart <= MAX_CLUSTER_SLICE_BYTES
+          ) {
+            endIdx += 1;
+          }
+
+          const endCue = this.cues[endIdx];
+          const sliceLen = endCue.offset - actualStart;
+          if (sliceLen > 0 && sliceLen <= MAX_CLUSTER_SLICE_BYTES * 2) {
+            const clusterPayload = await readSlice(this.file, actualStart, sliceLen);
+            const miniMkv = concatBytes([this.miniHeader, clusterPayload]);
+            return {
+              miniMkv,
+              startOffset: actualStart,
+              nextOffset: endCue.offset,
+              startTimeSec: startCue.timeSec,
+              endTimeSec: endCue.timeSec,
+              hasMore: true,
+            };
+          }
+        } else {
+          // Final cue: read all remaining contiguous clusters until the end of media data
+          let endOffset = actualStart;
+          let safety = 0;
+          while (endOffset < this.fileSize - 16 && safety < 64) {
+            const cl = await this.readClusterInfoAt(endOffset);
+            if (!cl || cl.offset !== endOffset) break;
+            if (cl.endOffset - actualStart > MAX_CLUSTER_SLICE_BYTES && endOffset > actualStart) {
+              break;
+            }
+            endOffset = cl.endOffset;
+            safety += 1;
+          }
+          if (endOffset > actualStart) {
+            const clusterPayload = await readSlice(this.file, actualStart, endOffset - actualStart);
+            const miniMkv = concatBytes([this.miniHeader, clusterPayload]);
+            return {
+              miniMkv,
+              startOffset: actualStart,
+              nextOffset: endOffset,
+              startTimeSec: startCue.timeSec,
+              endTimeSec: this.durationSec || startCue.timeSec + targetWindowSec,
+              hasMore: false,
+            };
+          }
+        }
+      }
+    }
+
+    // Fallback for unindexed MKVs without a Cues table: walk contiguous Cluster elements
     const first = await this.readClusterInfoAt(startOffset);
     if (!first) return null;
 
@@ -464,7 +547,6 @@ export class MkvClusterReader {
     ) {
       const next = await this.readClusterInfoAt(endOffset);
       if (!next) break;
-      // Only include contiguous clusters in one raw slice; stop if a non-cluster gap intervened
       if (next.offset !== endOffset) break;
       if (next.endOffset - actualStart > MAX_CLUSTER_SLICE_BYTES && clusterCount >= 1) {
         break;
@@ -474,7 +556,6 @@ export class MkvClusterReader {
       clusterCount += 1;
     }
 
-    // Peek at the next cluster (skipping Void/Tags or using Cues index) to determine exact continuation
     let after = await this.readClusterInfoAt(endOffset);
     if (!after) {
       const nextCueOff = this.findNextCueOffsetAfter(endOffset - 1);
