@@ -228,4 +228,92 @@ describe('MseStreamPlayer parallel multi-worker GOP pool', () => {
       expect(aux.cancel).toHaveBeenCalledTimes(1);
     }
   });
+
+  it('resolves user worker preferences and supports live scaling via setWorkerCount()', async () => {
+    const { resolveParallelWorkerCount } = await import('../src/player/mseStreamPlayer.js');
+    expect(resolveParallelWorkerCount('auto', 2)).toBe(2);
+    expect(resolveParallelWorkerCount('auto', 4)).toBe(3);
+    expect(resolveParallelWorkerCount('auto', 8)).toBe(4);
+    expect(resolveParallelWorkerCount(6, 8)).toBe(6);
+    expect(resolveParallelWorkerCount('8', 8)).toBe(8);
+    expect(resolveParallelWorkerCount(16, 8)).toBe(8);
+
+    window.MediaSource = FakeMediaSource;
+    globalThis.MediaSource = FakeMediaSource;
+    URL.createObjectURL = vi.fn((ms) => {
+      queueMicrotask(() => {
+        ms.readyState = 'open';
+        ms.dispatchEvent(new Event('sourceopen'));
+      });
+      return 'blob:fake-mse-scale';
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    const videoEl = new EventTarget();
+    videoEl.currentTime = 0;
+    videoEl.paused = false;
+    videoEl.readyState = 4;
+
+    const auxEngines = [];
+    const fakePrimaryEngine = {
+      async openMkvClusterStreamSession() {
+        return {
+          isClusterMode: true,
+          duration: 100,
+          strategy: { mode: 'full-transcode', label: 'Universal Transcode' },
+          probeSummary: null,
+          reader: {
+            firstClusterOffset: 0,
+            async readClusterWindow() {
+              return null;
+            },
+          },
+          async encodeClusterAtOffset() {
+            return {
+              data: makeFakeFmp4(1),
+              usedCopyTs: false,
+              startTimeSec: 0,
+              endTimeSec: 4,
+              nextOffset: 100,
+              hasMore: true,
+            };
+          },
+          async encodeWindowOnEngine() {
+            return {
+              data: makeFakeFmp4(2),
+              usedCopyTs: false,
+              startTimeSec: 4,
+              endTimeSec: 8,
+              nextOffset: -1,
+              hasMore: false,
+            };
+          },
+          spawnAuxiliaryEngine() {
+            const aux = {
+              ensureLoaded: vi.fn(async () => {}),
+              cancel: vi.fn(),
+            };
+            auxEngines.push(aux);
+            return aux;
+          },
+          async close() {},
+        };
+      },
+    };
+
+    const player = new MseStreamPlayer(videoEl, fakePrimaryEngine);
+    const result = await player.start({ name: 'test-4k.mkv', size: 20_000_000_000 }, { workerCount: 6 });
+    expect(result.workerCount).toBe(6);
+    expect(auxEngines.length).toBe(5);
+
+    // Live scale UP to 8 workers
+    expect(player.setWorkerCount(8)).toBe(8);
+    expect(auxEngines.length).toBe(7);
+
+    // Live scale DOWN to 4 workers (3 excess aux engines canceled cleanly)
+    expect(player.setWorkerCount(4)).toBe(4);
+    expect(auxEngines.slice(3).every((a) => a.cancel.mock.calls.length === 1)).toBe(true);
+
+    await player.destroy();
+  });
 });

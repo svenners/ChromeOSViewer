@@ -9,6 +9,7 @@ const DEFAULT_PREFS = {
   aspectMode: 'contain',
   loopMode: 'off', // 'off' | 'one' | 'all'
   subtitleSize: 'medium', // 'small' | 'medium' | 'large'
+  workerCount: 'auto', // 'auto' | 2 | 4 | 6 | 8
 };
 
 function safeRead(key, fallback) {

@@ -25,6 +25,19 @@ export function isMseSupported() {
 }
 
 /**
+ * Resolves the target parallel FFmpeg worker pool size (1–8) from user preference ('auto' or integer)
+ * and the device's reported logical CPU core count.
+ */
+export function resolveParallelWorkerCount(preferred = 'auto', hardwareCores = 4) {
+  const num = Number(preferred);
+  if (preferred !== 'auto' && Number.isFinite(num) && num >= 1) {
+    return Math.max(1, Math.min(8, Math.round(num)));
+  }
+  const cores = Number.isFinite(hardwareCores) && hardwareCores > 0 ? hardwareCores : 4;
+  return cores >= 6 ? 4 : cores >= 4 ? 3 : 2;
+}
+
+/**
  * Real-time progressive fMP4 streaming controller backed by FFmpeg.wasm + MediaSource Extensions.
  * - For MKV files of ANY size (including 9 GB–50 GB+ 4K HDR10/HEVC files), uses zero-copy
  *   Cue-aligned Matroska cluster slicing + hardware HEVC stream-copy when supported by ChromeOS.
@@ -79,6 +92,7 @@ export class MseStreamPlayer {
       audioStreamIndex = 0,
       forceFullTranscode = false,
       knownDuration = 0,
+      workerCount = 'auto',
       onStatus,
       onLoadProgress,
       onBufferUpdate,
@@ -235,7 +249,7 @@ export class MseStreamPlayer {
 
     if (useParallelPool) {
       const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-      const poolSize = cores >= 6 ? 4 : cores >= 4 ? 3 : 2;
+      const poolSize = resolveParallelWorkerCount(workerCount, cores);
       this.activeWorkerCount = poolSize;
       for (let i = 1; i < poolSize; i += 1) {
         const aux = this.session.spawnAuxiliaryEngine();
@@ -258,6 +272,50 @@ export class MseStreamPlayer {
       mimeType,
       workerCount: this.activeWorkerCount,
     };
+  }
+
+  /**
+   * Live-adjusts the parallel FFmpeg worker pool size during active software MKV transcoding
+   * without interrupting playback. Returns the resulting active worker count (or null if not in
+   * parallel software-transcode mode).
+   */
+  setWorkerCount(preferred = 'auto') {
+    if (
+      this.destroyed ||
+      !this.session?.isClusterMode ||
+      this.session.strategy.mode !== 'full-transcode' ||
+      typeof this.session.spawnAuxiliaryEngine !== 'function'
+    ) {
+      return null;
+    }
+
+    const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+    const targetPoolSize = resolveParallelWorkerCount(preferred, cores);
+    const targetAuxCount = Math.max(0, targetPoolSize - 1);
+
+    if (targetAuxCount > this.auxEngines.length) {
+      const toAdd = targetAuxCount - this.auxEngines.length;
+      for (let i = 0; i < toAdd; i += 1) {
+        const aux = this.session.spawnAuxiliaryEngine();
+        this.auxEngines.push(aux);
+        aux.ensureLoaded().catch(() => {
+          // Non-fatal; will retry on demand or fall back to primary worker
+        });
+      }
+    } else if (targetAuxCount < this.auxEngines.length) {
+      const removed = this.auxEngines.splice(targetAuxCount);
+      for (const aux of removed) {
+        try {
+          aux.cancel();
+        } catch {
+          // Ignore cleanup
+        }
+      }
+    }
+
+    this.activeWorkerCount = 1 + this.auxEngines.length;
+    this.#wakeLoop();
+    return this.activeWorkerCount;
   }
 
   /**
@@ -461,7 +519,6 @@ export class MseStreamPlayer {
    * and appends finished fMP4 fragments in strict playback order.
    */
   async #runParallelClusterLoop() {
-    const workers = [this.ffmpeg, ...this.auxEngines];
     const workerJobToken = new Map();
     let nextJobToken = 1;
     let queue = [];
@@ -469,7 +526,8 @@ export class MseStreamPlayer {
     let dispatchOffset = this.nextClusterOffset;
     let eofDispatched = dispatchOffset < 0;
 
-    const findIdleWorker = () => workers.find((w) => !workerJobToken.has(w)) || null;
+    const getWorkers = () => [this.ffmpeg, ...this.auxEngines];
+    const findIdleWorker = () => getWorkers().find((w) => !workerJobToken.has(w)) || null;
     const calcQueuedSec = () => queue.reduce((sum, item) => sum + item.windowDurationSec, 0);
 
     const resetForGeneration = () => {
@@ -506,6 +564,8 @@ export class MseStreamPlayer {
       const bufferedAhead = this.sourceBuffer
         ? getBufferedAhead(this.sourceBuffer.buffered, current)
         : 0;
+      const activePoolSize = getWorkers().length;
+      const lookaheadTarget = Math.max(PARALLEL_LOOKAHEAD_SEC, activePoolSize * 6);
 
       // 1. Dispatch consecutive Cue-aligned GOP windows to every idle worker up to lookahead target
       while (
@@ -513,8 +573,8 @@ export class MseStreamPlayer {
         this.generation === loopGen &&
         !eofDispatched &&
         dispatchOffset >= 0 &&
-        queue.length < workers.length * 2 &&
-        (this.justSought || bufferedAhead + calcQueuedSec() < PARALLEL_LOOKAHEAD_SEC)
+        queue.length < activePoolSize * 2 &&
+        (this.justSought || bufferedAhead + calcQueuedSec() < lookaheadTarget)
       ) {
         const worker = findIdleWorker();
         if (!worker) break;

@@ -110,6 +110,8 @@ const els = {
   speedGrid: $('speed-grid'),
   aspectGrid: $('aspect-grid'),
   loopModeGroup: $('loop-mode-group'),
+  workerCountGrid: $('worker-count-grid'),
+  workerCoresHint: $('worker-cores-hint'),
   btnForceTranscode: $('btn-force-transcode'),
   btnExportMp4: $('btn-export-mp4'),
   drawerPlaylist: $('drawer-playlist'),
@@ -155,6 +157,7 @@ const state = {
   loopMode: prefs.loopMode,
   playbackRate: prefs.playbackRate,
   subtitleSize: prefs.subtitleSize,
+  workerCount: prefs.workerCount ?? 'auto',
   effectiveVolume: Math.min(2, (prefs.volume ?? 1) * (prefs.boost ?? 1)),
   lastNonZeroVolume: 1,
   hideControlsTimer: null,
@@ -179,11 +182,15 @@ function hydrateIcons() {
 
 function initPreferencesUI() {
   els.fileInput.accept = buildFilePickerAccept();
+  if (els.workerCoresHint && navigator.hardwareConcurrency) {
+    els.workerCoresHint.textContent = `· ${navigator.hardwareConcurrency} cores`;
+  }
   applyVolumeLevel(state.effectiveVolume, false);
   applyPlaybackRate(state.playbackRate, false);
   applyAspectMode(state.aspectMode, false);
   applyLoopMode(state.loopMode, false);
   applySubtitleSize(state.subtitleSize, false);
+  applyWorkerCount(state.workerCount, false);
 }
 
 function registerServiceWorker() {
@@ -744,6 +751,7 @@ async function startFfmpegPlayback(item, token, options = {}) {
         audioStreamIndex,
         forceFullTranscode,
         knownDuration,
+        workerCount: state.workerCount,
         onStatus: (statusText) => {
           if (token !== state.loadToken) return;
           els.engineOverlaySubtitle.textContent = statusText;
@@ -1417,6 +1425,36 @@ function applySubtitleSize(size, persist = true) {
   if (persist) savePreferences({ subtitleSize: size });
 }
 
+function applyWorkerCount(pref, persist = true) {
+  const normalized = pref === 'auto' ? 'auto' : Math.max(1, Math.min(8, Number(pref) || 4));
+  state.workerCount = normalized;
+
+  if (els.workerCountGrid) {
+    els.workerCountGrid.querySelectorAll('button[data-workers]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.workers === String(normalized));
+    });
+  }
+
+  if (persist) savePreferences({ workerCount: normalized });
+
+  if (state.activeStreamPlayer) {
+    const liveCount = state.activeStreamPlayer.setWorkerCount(normalized);
+    if (liveCount !== null) {
+      state.streamWorkerCount = liveCount;
+      renderMediaInfo();
+      if (persist) {
+        showToast(`Software workers: ${liveCount}× (updated live)`);
+      }
+      return;
+    }
+  }
+
+  if (persist) {
+    const label = normalized === 'auto' ? 'Auto' : `${normalized}×`;
+    showToast(`Software workers set to ${label}`);
+  }
+}
+
 function cycleAbLoop() {
   if (!Number.isFinite(els.video.duration) || els.video.duration <= 0) return;
   const now = els.video.currentTime;
@@ -1873,6 +1911,13 @@ function bindEvents() {
     const btn = e.target.closest('button[data-loop]');
     if (btn) applyLoopMode(btn.dataset.loop);
   });
+
+  if (els.workerCountGrid) {
+    els.workerCountGrid.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-workers]');
+      if (btn) applyWorkerCount(btn.dataset.workers);
+    });
+  }
 
   els.subtitleSizeGroup.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-sub-size]');
